@@ -1,6 +1,6 @@
 # e164hub: tasks
 
-**Status:** draft for review, revision 1 · **Date:** 2026-12-22 · **Spec:** [`docs/spec.md`](spec.md), revision 6 · **Plan:** [`docs/plan.md`](plan.md), revision 6
+**Status:** revision 1, for the signed-off spec and plan · **Date:** 2026-12-23 · **Spec:** [`docs/spec.md`](spec.md), revision 6 · **Plan:** [`docs/plan.md`](plan.md), revision 6
 
 The spec says what must be true, and the plan says how. This file splits the plan into tasks small enough to build, test and review one at a time. **No task starts until the spec, the plan and this list are signed off** (spec: Ask first).
 
@@ -41,7 +41,7 @@ A task's wave is one more than the latest wave among the tasks it needs, so task
 | 8 | T2.6, T3.3, T4.2, T4.3, T5.2, T6.1 |  |
 | 9 | T3.4, T3.5, T3.6, T3.7, T4.4, T4.6, T6.3 | The committer tasks plug into hooks T3.3 leaves, so they don't share files |
 | 10 | T3.8, T3.10, T4.5, T4.7, T4.8, T5.1, T6.2, T6.4 |  |
-| 11 | T3.9, T4.9, T5.3, T6.5 |  |
+| 11 | T3.9, T4.9, T5.3, T6.5, T6.9 |  |
 | 12 | T5.4 |  |
 | 13 | T5.5, T7.1 |  |
 | 14 | T6.6, T7.2 |  |
@@ -122,12 +122,12 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Verify:** `go run ./spikes/s5-franz/ -rate 88000 -duration 1h`, with the results in §19
 - **Not here:** the production `kafka` package (T1.17).
 
-### T0.6 S6: HMAC and name sealing cost
+### T0.6 S6: token and name sealing cost
 
 - **Covers:** N5, F7 · **Read:** §12.1, §12.2, §19 (S6) · **Needs:** none
 - **Files:** `spikes/s6-crypto/`
 - **Acceptance:**
-  1. HMAC-SHA256 into a caller's buffer, and XChaCha20-Poly1305 sealing with a `crypto/rand` nonce, each make 0 allocations per call.
+  1. An AES-256 phone token into a caller's buffer, and XChaCha20-Poly1305 sealing with a `crypto/rand` nonce, each make 0 allocations per call.
   2. Each runs at ≥ 200k operations/s per core.
 - **Verify:** `go test -bench . -benchmem ./spikes/s6-crypto/`
 
@@ -139,7 +139,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   1. On Karapace: fetch a schema by ID; `GET /schemas/ids/{id}/versions`; `GET /subjects/{subject}/versions/{v}` and the version list with `?deleted=true`.
   2. protocompile compiles the subject's versions, resolving references such as `google/type/date.proto` from the registry.
   3. With the real `.proto`: the message is flat, every field type is in §5.3, and the message-index path producers use is recorded.
-  4. The same calls work on the production registry with its authentication.
+  4. The same calls work on the production registry with its authentication, once it is known (I12).
   5. A decoder table built from the compiled schema decodes a sample record with 0 allocations.
 - **Verify:** `go test -tags=e2e ./spikes/s7-registry/`, with the findings in §19
 
@@ -175,13 +175,13 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 ### T1.3 Test schemas
 
 - **Covers:** F1, N9 · **Read:** §5.3, §11.2, §17.1, I1 · **Needs:** T1.2
-- **Files:** `testdata/phone_v1.proto`, `testdata/phone_v2.proto`, `testdata/README.md`
-- **Build:** v1 is the 43 sample columns as one flat message; v2 adds two fields. Both are `OPEN(I1)` until the real schema arrives.
+- **Files:** `testdata/schemas/phone_profile_v2.proto`, `testdata/README.md`, a test under `internal/testutil/`. `proto/e164hub/phone/v1/phone_profile.proto` (v1) already exists (I1).
+- **Build:** a test-only v2: the same package and message as v1, plus two fields. It sits outside `proto/`, so buf never sees two definitions of `PhoneProfile`.
 - **Acceptance:**
-  1. v1 has one field per column in `testdata/sample-profile.json`, with types from §5.3 and presence (`optional` or wrappers) wherever a column can be null (I8).
-  2. v2 is v1 plus two new fields, numbered above every v1 field.
-  3. Both compile with protocompile.
-  4. `testdata/README.md` says where they come from and that they are stand-ins for I1.
+  1. v1 compiles with protocompile: 40 fields, every one with presence (I8).
+  2. v2 is v1 plus two new fields numbered 41 and 42, with the same package and message name.
+  3. A test compiles both and checks that v2 differs from v1 only by those two fields.
+  4. `testdata/README.md` says v2 is test-only, and that v1 is the contract with upstream: changing it needs review (spec: Ask first).
 
 ### T1.4 Conformance cases
 
@@ -216,7 +216,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Acceptance:**
   1. Incrementing a pre-resolved counter or histogram makes 0 allocations.
   2. `writer_gc_cycles_total`, `writer_gc_pause_seconds`, `writer_gc_assist_seconds_total` and `writer_heap_alloc_bytes_total` come from the `runtime/metrics` names in §6.9.
-  3. The log handler passes only allowlisted keys (partition, offsets, reason, schema ID, file path, HMAC prefix, counts, durations, error kind). Any other attribute is dropped and counted (test).
+  3. The log handler passes only allowlisted keys (partition, offsets, reason, schema ID, file path, token prefix, counts, durations, error kind). Any other attribute is dropped and counted (test).
   4. The metrics endpoint serves the registry.
 - **Verify:** `go test ./internal/observability/`
 
@@ -227,7 +227,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Acceptance:**
   1. `murmur2` and `toPositive` match the test vectors of Kafka's Java `Utils.murmur2`.
   2. `Shard(key) = toPositive(murmur2(key)) % 256`.
-  3. The key check accepts exactly the I2 format: digits only, country code included, 1–15 digits (`OPEN(I2)`).
+  3. The key check accepts exactly 16 bytes, a phone token (D32). Anything else is refused.
   4. Both make 0 allocations.
   5. A fuzz test never panics.
 - **Verify:** `go test ./internal/e164/ && go test -fuzz FuzzKey -fuzztime 30s ./internal/e164/`
@@ -237,32 +237,36 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** F4 · **Read:** §10.1, I2 · **Needs:** T1.7
 - **Files:** `internal/e164/normalize.go` and its test
 - **Acceptance:**
-  1. `+` followed by 1–15 digits becomes the I2 key bytes with a syntax check only.
+  1. `+` followed by 1–15 digits, the first not 0, is accepted as E.164 unchanged, after a syntax check only.
   2. A national number with `region` is parsed with `nyaruka/phonenumbers` and formatted as E.164 without `IsValidNumber`, so a number in a range newer than the library still works (test with such a number).
   3. `%2B` in the path is handled.
   4. Bad input returns a typed error that the API maps to 400; the error doesn't contain the input.
-  5. For synthetic producer keys, `normalize(key in E.164) == key`.
+  5. For synthetic numbers, normalizing the E.164 form returns it unchanged.
+  6. A number with neither `+` nor `region` is bad input: there is no default region (I2).
 - **Verify:** `go test ./internal/e164/`
 
-### T1.9 `pii`: HMAC and keys
+### T1.9 `pii`: phone tokens and keys
 
-- **Covers:** F7, N5, N6 · **Read:** §12.1, §0.5 (example) · **Needs:** T1.2
-- **Files:** `internal/pii/hmac.go`, `internal/pii/keys.go` and their tests
+- **Covers:** F7, N5, N6 · **Read:** §12.1, D32, §0.5 (example) · **Needs:** T1.2
+- **Files:** `internal/pii/token.go`, `internal/pii/keys.go`, `testdata/token_vectors.json` and their tests
 - **Acceptance:**
-  1. `AppendHMAC` matches the RFC 4231 HMAC-SHA256 test vectors.
-  2. It makes 0 allocations.
-  3. A `KeyProvider` interface has an env-var implementation for `E164HUB_HMAC_KEY` and its version; a bad key fails without echoing it.
+  1. The AES-256 block matches the FIPS-197 AES-256 known answer, and `AppendToken` pads the number with zero bytes to 16.
+  2. Decrypting a token gives back its number (test only), and 10,000 synthetic numbers give 10,000 different tokens.
+  3. It makes 0 allocations.
+  4. `testdata/token_vectors.json` lists at least 20 synthetic numbers (country code 999, every length from the shortest to 15 digits) and their tokens under a published test key, and a test checks them.
+  5. A `KeyProvider` interface has an env-var implementation for `E164HUB_TOKEN_KEY` and its version; a bad key fails without echoing it.
 - **Verify:** `go test ./internal/pii/`
 
 ### T1.10 `pii`: sealing `elected_name`
 
 - **Covers:** F7, N5 · **Read:** §12.2 · **Needs:** T1.9
-- **Files:** `internal/pii/seal.go` and its test
+- **Files:** `internal/pii/seal.go`, `testdata/seal_vectors.json` and their tests. Upstream seals (D33); in e164hub, lookups open, and loadgen and `e164hub-partcheck` seal and open with the test key.
 - **Acceptance:**
-  1. The sealed form is `key version (1 B) ‖ nonce (24 B) ‖ ciphertext ‖ tag (16 B)`, with `phone_hmac` as associated data.
-  2. Opening uses the version → key map; an unknown version, a changed byte, or another row's HMAC fails.
+  1. The sealed form is `key version (1 B) ‖ nonce (24 B) ‖ ciphertext ‖ tag (16 B)`, with `phone_token` as associated data.
+  2. Opening uses the version → key map; an unknown version, a changed byte, or another row's token fails.
   3. Seal and open into caller buffers make 0 allocations.
   4. Nonces come from `crypto/rand`; a test hook allows a fixed nonce for a known-answer test.
+  5. `testdata/seal_vectors.json` lists at least 10 synthetic names (empty, ASCII, non-Latin scripts, 291 bytes long) with key, nonce, token and sealed bytes, for upstream producers to check their code, and a test checks them.
 - **Verify:** `go test ./internal/pii/`
 
 ### T1.11 `wire`: Confluent framing
@@ -283,7 +287,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Files:** `deploy/docker-compose.yml`, `deploy/init/`, the e2e job in `.github/workflows/ci.yml`
 - **Acceptance:**
   1. `docker compose -f deploy/docker-compose.yml up -d --wait` starts fake-gcs-server, Redpanda and Karapace 6.2.x, all healthy, on a machine with no GCP access.
-  2. The init step creates the four topics with the §4.3 settings, including `LogAppendTime` on `e164hub.files`, and the bucket.
+  2. The init step creates the four topics with the §4.3 settings, including `LogAppendTime` on `e164hub.files`, and the bucket, and sets Karapace's global compatibility to `FULL_TRANSITIVE` (I7).
   3. Every image is pinned to a version.
   4. CI runs `go test -tags=e2e ./...` against the stack.
 - **Verify:** `docker compose -f deploy/docker-compose.yml up -d --wait && go test -tags=e2e ./...`
@@ -298,7 +302,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   3. Lists a subject's versions with `?deleted=true`.
   4. Sends basic auth when the env vars are set; has timeouts and bounded retries.
   5. Compiles a version with protocompile, resolving references and well-known types.
-  6. An e2e test registers `testdata/phone_v1.proto` and `phone_v2.proto` in Karapace and reads them back.
+  6. An e2e test registers `phone_profile.proto` and `testdata/schemas/phone_profile_v2.proto` in Karapace as versions 1 and 2 of one subject, and reads them back.
 - **Verify:** `go test ./internal/registry/ && go test -tags=e2e ./internal/registry/`
 
 ### T1.14 `tableschema`: protobuf to Iceberg
@@ -309,8 +313,8 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   1. Every protobuf type in §5.3 maps to the Iceberg and Parquet types shown.
   2. The system columns have the §5.2 IDs and types; `_ord_k` columns get `1,000,001,000 + k`.
   3. Unsupported types (uint64, fixed64, other messages, repeated, map) fail with an error naming the field number.
-  4. Encrypted fields become `binary`; a plaintext-number field is left out (`OPEN(I1)`).
-  5. A golden test pins the schema built from `testdata/phone_v1.proto`.
+  4. Fields in `E164HUB_ENCRYPTED_FIELDS` become `binary`; a schema in which one isn't `bytes` is refused.
+  5. A golden test pins the schema built from `proto/e164hub/phone/v1/phone_profile.proto`.
 - **Verify:** `go test ./internal/tableschema/`
 
 ### T1.15 `tableschema`: additivity and column groups
@@ -329,13 +333,14 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 ### T1.16 Messages on our topics
 
 - **Covers:** N4, F6 · **Read:** §4.3, §6.7, §8.3 · **Needs:** T1.2
-- **Files:** `proto/e164hub/v1/`, `buf.yaml`, `buf.gen.yaml`, the generated Go package under `internal/kafka/pb/`
+- **Files:** `proto/e164hub/v1/`, `buf.yaml`, `buf.gen.yaml`, the generated Go package under `internal/kafka/pb/`. `buf.yaml` depends on `buf.build/googleapis/googleapis` for `google/type/date.proto`.
 - **Build:** `descriptor.proto` as in §6.7 (revision 6 fields included), plus `commit.proto` and `compaction.proto` as in §8.3. Adding `buf` and `protoc-gen-go` needs the §0.1 OK.
 - **Acceptance:**
   1. The messages match §6.7 and §8.3 field for field and number for number.
   2. The generated code is committed and regenerates without a diff.
   3. Round-trip tests for each message.
-- **Verify:** `buf generate && git diff --exit-code && go test ./internal/kafka/pb/`
+  4. `buf lint` passes with the STANDARD rules for every file under `proto/`, `phone_profile.proto` included. Go code is generated only for `proto/e164hub/v1/`: the raw message is compiled at run time from the registry (§6.1).
+- **Verify:** `buf lint && buf generate && git diff --exit-code && go test ./internal/kafka/pb/`
 
 ### T1.17 `kafka`: clients and memory pools
 
@@ -402,8 +407,8 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** N9 · **Read:** §17.1, §6.1, D27 · **Needs:** T1.3, T1.7, T1.11, T1.13, T1.17
 - **Files:** `cmd/e164hub-loadgen/`
 - **Acceptance:**
-  1. Generates synthetic rows: numbers with country code 999, made-up names, and other columns drawn to match `testdata/sample-profile.json` (plan §0.4). It registers the test schemas in Karapace.
-  2. Produces Confluent-framed protobuf keyed in the I2 format and partitioned with murmur2 over 256 partitions.
+  1. Generates synthetic `PhoneProfile` rows: numbers with country code 999, made-up names, and other fields drawn to match `testdata/sample-profile.json` (plan §0.4), except that `spammer` is always true or false where the sample left it empty (I1). It registers the test schemas in Karapace.
+  2. Produces Confluent-framed protobuf keyed by phone tokens and with names sealed under the test keys (D32, D33), and partitioned with murmur2 over 256 partitions.
   3. Flags set the rate, the mix of schema versions, duplicates, late and out-of-order delivery, and bad records of each skip reason in §6.1, bad timestamps included.
   4. Records are stamped when sent, from a configurable number of producers whose clocks can be skewed on purpose (D27, I15).
   5. A dump mode sends one record for every test number, then changes (§11.5).
@@ -430,7 +435,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** N5, N7 · **Read:** §5.4, §7 · **Needs:** T1.14, T0.4
 - **Files:** `internal/parquetenc/thrift.go`, `internal/parquetenc/footer.go` and their tests
 - **Acceptance:**
-  1. Writes `FileMetaData` in the Thrift compact protocol into a preallocated buffer: schema elements with field IDs and logical types, row groups, column chunks, min/max on `phone_hmac`, bloom filter offsets.
+  1. Writes `FileMetaData` in the Thrift compact protocol into a preallocated buffer: schema elements with field IDs and logical types, row groups, column chunks, min/max on `phone_token`, bloom filter offsets.
   2. 0 allocations.
   3. parquet-go parses the footer and reports exactly the expected metadata.
 - **Verify:** `go test ./internal/parquetenc/`
@@ -452,7 +457,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** N2 · **Read:** §5.4, §7 · **Needs:** T2.2
 - **Files:** `internal/parquetenc/bloom.go` and its test
 - **Acceptance:**
-  1. A split-block bloom filter per row group on `phone_hmac`, with xxhash64 as the Parquet spec requires.
+  1. A split-block bloom filter per row group on `phone_token`, with xxhash64 as the Parquet spec requires.
   2. Bits per row come from config (14 for L0 and L1, 10 for base).
   3. Filters sit after the last row group and before the footer.
   4. Measured false-positive rate within 20% of S4's figures.
@@ -477,7 +482,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   1. Parses our footers and walks a row group's page headers.
   2. Decompresses pages and decodes PLAIN values and definition levels.
   3. Projects by field ID: a column the file lacks reads as null.
-  4. Finds a row by binary search on `phone_hmac` within a row group.
+  4. Finds a row by binary search on `phone_token` within a row group.
   5. Per-column cursors advance one value at a time, decoding a page only when the last one is used up.
   6. 0 allocations per row or page after warm-up; a file we didn't write fails with a clear error.
 - **Verify:** `go test ./internal/parquetread/`
@@ -617,7 +622,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** F1, F2, F6, N5, N6 · **Read:** §6.1, §6.2, §6.9, D27 · **Needs:** T1.7, T1.9, T1.10, T1.11, T1.17, T1.18, T1.19, T1.23
 - **Files:** `internal/writer/consume.go`, `internal/writer/record.go`, `internal/writer/skips.go`, `cmd/e164hub-writer/`
 - **Acceptance:**
-  1. Per record: frame, key check, HMAC, decode, seal, append; the whole function makes 0 allocations (`testing.AllocsPerRun` with a pooled record).
+  1. Per record: frame, key check, token copy, decode, sealed-field check, append; the whole function makes 0 allocations (`testing.AllocsPerRun` with a pooled record).
   2. Each record is recycled once copied.
   3. Each §6.1 skip reason goes into the batch's preallocated skip list and `writer_skipped_total{reason}`, with one log line per run of skips (partition, offsets, reason only).
   4. A wrong message index or a transactional record (with transactions off) pauses the partition and sets `writer_paused_partitions{reason}`.
@@ -737,8 +742,8 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** F2, F3, N5 · **Read:** §9.3, §11.3 · **Needs:** T2.4, T2.5, T1.20
 - **Files:** `internal/compactor/merge.go` and its test
 - **Acceptance:**
-  1. A min-heap by (`phone_hmac` ascending, `src_order` descending) over inputs read with `parquetread`.
-  2. Rows are merged by group with `groupmerge`, and the output is in strictly increasing HMAC order.
+  1. A min-heap by (`phone_token` ascending, `src_order` descending) over inputs read with `parquetread`.
+  2. Rows are merged by group with `groupmerge`, and the output is in strictly increasing token order.
   3. Inputs written under older schemas are projected to the current schema.
   4. 0 allocations per row.
   5. Every conformance case, split across random inputs, gives the expected rows.
@@ -797,7 +802,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Files:** `internal/lookup/updates.go`, `internal/lookup/switch.go` and their tests
 - **Acceptance:**
   1. After loading, it subscribes to `e164hub.commits` at the end offset, re-reads the hint, and from then on reads the hint every `E164HUB_HINT_POLL`.
-  2. Each newer version is loaded incrementally in the background, in order, and swapped in at its `activate_at_ms` by the pod's clock; a version found through the hint gets the same switch time from its commit time.
+  2. Each newer version is loaded incrementally in the background, in order, and swapped in at its `activate_at_ms` by the pod's clock; a version found only through the hint read is swapped in as soon as it's loaded, without failing readiness (§10.4).
   3. A pod that hasn't swapped in a version whose switch time has passed fails readiness until it has, and `lookup_behind_seconds` reports how long (test with a fake clock and a slowed GCS).
   4. Older announcements are ignored.
   5. A 404 starts one incremental reload for the whole pod; requests that hit 404 wait for it and retry once.
@@ -809,7 +814,7 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Covers:** F2, F4, F7, N2 · **Read:** §10.2, §11.3, §12 · **Needs:** T6.1, T1.8, T1.9, T1.10, T1.20
 - **Files:** `internal/lookup/read.go`, `internal/lookup/hedge.go` and their tests
 - **Acceptance:**
-  1. Key → HMAC → shard; binary search in the base; bloom probes for recent files.
+  1. Number → E.164 → token → shard; binary search in the base; bloom probes for recent files.
   2. Candidate row groups are read in parallel with ranged GETs, hedged after the recent p95 and capped at 10% of reads.
   3. Rows are found by binary search and merged by group for vN's groups only; `elected_name` is opened.
   4. Over the budget, the oldest filters are dropped and their files read as "maybe" (§10.3).
@@ -822,9 +827,10 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 - **Files:** `internal/lookup/api.go`, `cmd/e164hub-lookup/`
 - **Acceptance:**
   1. `GET /v{N}/numbers/{number}` returns the §10.1 statuses and bodies.
-  2. `fields` holds exactly vN's columns with proto names; `recorded_under_schema` and `as_of` describe the newest record merged in.
-  3. Every conformance case passes through HTTP.
-  4. Responses and logs hold no number or name; logs hold at most an 8-hex-character HMAC prefix.
+  2. `fields` holds exactly vN's columns with proto names, `elected_name` opened; `number` is the row's token decrypted; `recorded_under_schema` and `as_of` describe the newest record merged in.
+  3. A sealed value that fails to open gives a 500 and increments `lookup_open_failures_total`.
+  4. Every conformance case passes through HTTP.
+  5. Error responses and logs hold no number or name; logs hold at most an 8-hex-character token prefix.
 - **Verify:** `go test ./internal/lookup/`
 
 ### T6.5 Lookup: freshness and lookup metrics
@@ -869,14 +875,25 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   4. Reads per lookup and lookup latency are recorded through the dump.
 - **Verify:** `go test -tags=e2e ./test/e2e/ -run Dump`
 
+
+### T6.9 Lookup: authentication and rate limits (production)
+
+- **Covers:** N10, N6 · **Read:** §10.1 (Access), I10 · **Needs:** T6.4
+- **Files:** `internal/lookup/auth.go`, `internal/lookup/ratelimit.go` and their tests
+- **Acceptance:**
+  1. With `E164HUB_AUTH_ISSUER` set, a request without a token, or with one that is expired, for another audience, from another issuer or wrongly signed, gets a 401. A test runs its own issuer with a local key set.
+  2. With it unset, requests pass without a token, and the pod logs once at startup that authentication is off.
+  3. Each caller (`sub`) gets `E164HUB_RATE_LIMIT` requests a second with a burst of twice that; the next request gets a 429 with `Retry-After`. Limiters for idle callers are dropped, so memory stays bounded.
+  4. Metrics count requests, 404s, 401s and 429s per caller; no number, name or token appears in them or in logs.
+- **Verify:** `go test ./internal/lookup/`
 ---
 
 ## Phase 7. Hardening
 
 ### T7.1 Kubernetes manifests
 
-- **Covers:** N1, N5, N8 · **Read:** §4.2, §6.5, §6.6, §10.6, D30, Appendix B · **Needs:** T4.6, T5.4, T6.4, T3.6
-- **Files:** `deploy/k8s/`
+- **Covers:** N1, N5, N8, N10 · **Read:** §4.2, §6.5, §6.6, §10.1, §10.6, D30, Appendix B · **Needs:** T4.6, T5.4, T6.4, T6.9, T3.6
+- **Files:** `deploy/k8s/`, `deploy/kafka/`
 - **Acceptance:**
   1. One Deployment per component with the §4.2 resources; no StatefulSets.
   2. Writers: `GOGC=off`, `GOMEMLIMIT=2500MiB`, a 60 s grace period, `maxUnavailable: 0`, `maxSurge: 2`.
@@ -884,7 +901,9 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   4. Keys come from env vars set from Secrets, never from the manifests themselves.
   5. Writer pods get their zone for `kgo.Rack` from the GCE metadata server, or `E164HUB_KAFKA_RACK` where that isn't reachable.
   6. HorizontalPodAutoscalers as D30 says: writers 8–64 on lag and CPU with a 15-min scale-down window, one pod at a time; compactors 2–8 on `compactor_overdue_shards`; lookups 3–9 on CPU.
-- **Verify:** `kubectl apply --dry-run=server -f deploy/k8s/`
+  7. `deploy/kafka/` creates the four §4.3 topics on Redpanda with their settings, `e164hub.phone-profiles` included, and sets ACLs: upstream producers may only write to `e164hub.phone-profiles`, and each of our components gets only the reads and writes §4.3 lists for it (I5). Run twice, it changes nothing.
+  8. Production lookups sit behind an external HTTPS load balancer (GKE Gateway) with TLS, and have `E164HUB_AUTH_ISSUER` and `E164HUB_AUTH_AUDIENCE` set; the dev environment's manifests leave them unset (I10).
+- **Verify:** `kubectl apply --dry-run=server -f deploy/k8s/` and `deploy/kafka/` against the local Redpanda
 
 ### T7.2 Alerts and dashboards
 
@@ -907,11 +926,11 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
 
 ### T7.4 GCP soak, zone drain and operations budget
 
-- **Covers:** N1, N2, N5, N8 · **Read:** §16, §17.2 (Availability, Ops budget, GCP load test) · **Needs:** T7.1, T7.2, T6.7
+- **Covers:** N1, N2, N3, N5, N8 · **Read:** §16, §17.2 (Availability, Ops budget, GCP load test) · **Needs:** T7.1, T7.2, T6.7
 - **Files:** `deploy/soak/gcp/`
 - **Acceptance:**
   1. 24 h at 116k rows/s with 3× bursts, and lookups at 100/s with bursts to 1,000/s.
-  2. Lag recovers after each burst; lookup p99 stays under 100 ms; no pod exceeds 4 GiB.
+  2. Lag recovers after each burst; lookup p99 stays under 100 ms; freshness p99 (`lookup_freshness_seconds`) stays at or under 120 s (N3); no pod exceeds 4 GiB.
   3. No writer pod runs more than one GC cycle in any hour, pauses for more than 1 ms, or loses more than 5% of its throughput during a cycle.
   4. Lookups keep succeeding while a pod is killed, a zone is drained, a deploy rolls out, Kafka is down and ingest is stopped.
   5. Daily GCS operation counts are within 10% of §16.2; cost within 20% of §16.
@@ -937,14 +956,14 @@ Spike code goes under `spikes/` and is never imported by production code (plan �
   4. Lookups run throughout at 100/s, with bursts to 1,000/s; reads per lookup, bloom filter memory and p99 are recorded and compared with N2.
 - **Verify:** the results in `deploy/dump-rehearsal/RESULTS.md`
 
-### T7.7 Partitioner check before the day-0 dump
+### T7.7 Token and partitioner check before the day-0 dump
 
-- **Covers:** F1 · **Read:** §6.1 (step 3), I18 · **Needs:** T1.7, T1.17
+- **Covers:** F1 · **Read:** §6.1 (step 3), §12.1, D32, I18 · **Needs:** T1.7, T1.9, T1.17
 - **Files:** `cmd/e164hub-partcheck/`
-- **Build:** a tool that reads a test topic with the raw topic's 256 partitions, to which each upstream producer has sent synthetic test keys, and checks every record's partition.
+- **Build:** a tool that reads a test topic with the raw topic's 256 partitions. Each upstream producer sends the numbers in `testdata/token_vectors.json`, given to it in varied formats (spaces, dashes, national form), through its own normalize-and-encrypt code under the test key. The tool checks every record's key and partition.
 - **Acceptance:**
-  1. Reports, per producer (from a header the test sets), how many records were in `murmur2(key) % 256` and how many weren't, and exits non-zero on any mismatch.
-  2. Prints partitions and offsets only, never a key.
+  1. Reports, per producer (from a header the test sets), how many records had the expected token for their vector (also from a header), an `elected_name` that opens under the test key with that token and equals the vector's name, and a partition of `murmur2(key) % 256`, and how many didn't, and exits non-zero on any mismatch.
+  2. Prints partitions and offsets only, never a key or a name.
   3. Run against every upstream producer before the day-0 dump, with the result recorded in the runbook (T7.5).
 - **Verify:** `go test ./cmd/e164hub-partcheck/` and a run against the local stack with one murmur2 and one CRC32 producer
 

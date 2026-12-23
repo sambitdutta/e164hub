@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package e164hub.phone.v1;
+
+import "google/type/date.proto";
+
+// PhoneProfile is the current state of one phone number. Upstream publishes it
+// on the raw topic for every change, and once per number in the day-0 dump.
+//
+// - The number itself is never a field. The Kafka key carries it as a phone
+//   token: its E.164 form, AES-256 encrypted (plan D32).
+// - Every field has presence. An unset field is stored as null and replaces the
+//   number's earlier value, so each message carries the number's full state.
+// - Dates are whole dates: year, month and day all set.
+// - Changes are additive only (plan D22): add fields under new numbers; never
+//   remove, rename, renumber or retype one. The package stays v1.
+message PhoneProfile {
+  optional double in_score = 1;
+  optional double out_score = 2;
+  optional double out_in_ratio = 3;
+  optional double call_spread = 4;
+  optional double dc_score = 5;
+  optional double spam_connection_score = 6;
+  optional double strong_spam_connection_ratio = 7;
+  optional double strong_weak_connection_ratio = 8;
+  optional int64 recycles_count = 9;
+  optional int64 elected_name_changes_count = 10;
+  optional double block_score = 11;
+  google.type.Date elected_name_lifetime = 12;
+  google.type.Date first_seen = 13;
+  google.type.Date last_seen = 14;
+  // Always set, to true or false.
+  optional bool spammer = 15;
+  optional double outgoing_call_spread = 16;
+  optional double incoming_call_spread = 17;
+  optional double call_pickup_rate = 18;
+  // Personal data, sealed by upstream (plan §12.2): key version (1 byte),
+  // nonce (24), XChaCha20-Poly1305 ciphertext, tag (16), with the Kafka key
+  // (the phone token) as associated data.
+  optional bytes elected_name = 19;
+
+  optional double in_score_7days = 20;
+  optional double out_score_7days = 21;
+  optional double out_in_ratio_7days = 22;
+  optional double call_spread_7days = 23;
+  optional double incoming_call_spread_7days = 24;
+  optional double outgoing_call_spread_7days = 25;
+
+  optional double in_score_14days = 26;
+  optional double out_score_14days = 27;
+  optional double out_in_ratio_14days = 28;
+  optional double call_spread_14days = 29;
+  optional double incoming_call_spread_14days = 30;
+  optional double outgoing_call_spread_14days = 31;
+
+  optional double in_score_30days = 32;
+  optional double out_score_30days = 33;
+  optional double out_in_ratio_30days = 34;
+  optional double call_spread_30days = 35;
+  optional double incoming_call_spread_30days = 36;
+  optional double outgoing_call_spread_30days = 37;
+
+  google.type.Date active_since = 38;
+  optional int64 trust_score = 39;
+  optional double is_business_probability = 40;
+}
