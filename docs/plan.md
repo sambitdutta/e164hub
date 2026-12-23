@@ -1,6 +1,6 @@
 # e164hub: implementation plan
 
-**Status:** draft for review, revision 6 · **Date:** 2026-12-22 · **Repository:** `github.com/sambitdutta/e164hub` · **Spec:** [`docs/spec.md`](spec.md) · **Tasks:** [`docs/tasks.md`](tasks.md) · No code has been changed yet.
+**Status:** signed off, revision 6 · **Date:** 2026-12-23 · **Repository:** `github.com/sambitdutta/e164hub` · **Spec:** [`docs/spec.md`](spec.md) · **Tasks:** [`docs/tasks.md`](tasks.md) · Coding follows `docs/tasks.md`.
 
 e164hub:
 - reads phone-number records from Kafka;
@@ -61,14 +61,14 @@ Each entry gives the section's key points, so you can tell which sections a task
 - [§2 Open inputs](#2-open-inputs): I1–I21, and the default to build against until each is answered. Code built on a default is marked `OPEN(Ix)`.
 - [§3 Sizing](#3-sizing): 116k rows/s average and ≈ 350k peak; ≈ 115 B per stored row; ≈ 0.86 TB base; one 3–5 MB L0 file per partition a minute; 1,000 lookups/s at peak.
 - [§4 Architecture](#4-architecture): writers → GCS and `e164hub.files` → committer → table metadata, `e164hub.commits` and `e164hub.compaction` → compactors; lookups need only GCS. Components, topics and the GCS layout.
-- [§5 Tables and files](#5-tables-and-files): one Iceberg v2 table `phone`, `identity(phone_shard)`, rows sorted by `phone_hmac`; system columns and field IDs; protobuf → Iceberg types; Parquet layout and bloom filters; one shared L0 manifest plus one manifest per shard.
+- [§5 Tables and files](#5-tables-and-files): one Iceberg v2 table `phone`, `identity(phone_shard)`, rows sorted by `phone_token`; system columns and field IDs; protobuf → Iceberg types; Parquet layout and bloom filters; one shared L0 manifest plus one manifest per shard.
 - [§6 Writer](#6-writer): the per-record path, which never allocates; mmap'd arenas; closing a file (sort, merge, encode, upload, descriptor, offset commit); backpressure; rebalancing; the descriptor message; accounting for every offset; no GC pauses (§6.9).
 - [§7 Parquet encoder and reader](#7-parquet-encoder-and-reader): our own allocation-free encoder and reader for flat schemas; PLAIN, zstd, split-block bloom filters, a hand-written Thrift footer.
 - [§8 Committer](#8-committer): the 15 s commit cycle; validation; schema changes; create-only-if-absent metadata; announcements and shard events; skip files and the gap check.
 - [§9 Compactor](#9-compactor): shards owned through a Kafka group; minor (L0 → L1) and major (→ 512 MB base files) jobs; k-way merge by column group; streaming reads and uploads.
 - [§10 Lookup service](#10-lookup-service): the API; ≈ 1.10 GCS reads per lookup; the in-memory index; all pods switch versions together and never serve a stale one (D31); freshness ≤ 82 s; startup without Kafka; availability; why the reader is Go (§10.7).
 - [§11 Schema versions](#11-schema-versions): additive schemas only; column groups; the merge-by-group rule every stage uses, with a worked example; rolling out a new version; the day-0 dump.
-- [§12 Security and PII](#12-security-and-pii): numbers stored as HMAC-SHA256; `elected_name` sealed with XChaCha20-Poly1305; keys from env vars.
+- [§12 Security and PII](#12-security-and-pii): numbers arrive and are stored only as phone tokens (AES-256, computed upstream); `elected_name` sealed upstream with XChaCha20-Poly1305; lookups return both decrypted; keys from env vars.
 - [§13 Fencing and garbage collection](#13-fencing-and-garbage-collection): what stops stale processes from doing harm; when replaced, expired and orphaned files are deleted.
 - [§14 Failures and recovery](#14-failures-and-recovery): each failure, what happens, and how it recovers.
 - [§15 Observability](#15-observability): metrics and alert thresholds (spec F8).
@@ -100,13 +100,15 @@ Everything in §0 is a **(Default)**: the repository has no conventions to copy 
 | Payload decoding | `google.golang.org/protobuf/encoding/protowire` | |
 | Compiling registry schemas | `github.com/bufbuild/protocompile` | |
 | Lookup normalization | `github.com/nyaruka/phonenumbers` | |
+| Lookup authentication (production) | `github.com/coreos/go-oidc/v3` | verifies OIDC tokens from any standard identity provider (I10) |
+| Per-caller rate limits | `golang.org/x/time/rate` | |
 | Manifests | `github.com/hamba/avro/v2` (already present) or `iceberg-go` | S3 decides |
 | GCS | `cloud.google.com/go/storage` | already present |
 | Metrics | `github.com/prometheus/client_golang` | |
 | Logging | `log/slog` | standard library |
 | Messages on our topics | `protoc-gen-go`, run through `buf generate` | dev tool only; the generated code is committed |
 | Table and files | Iceberg v2; Parquet with data page v1 and zstd | |
-| Production Kafka | Redpanda BYOC, three zones in asia-south1 (I19) | v25.3 or later, for Kafka topic IDs (KIP-516, §8.1) and `message.timestamp.before/after.max.ms` (§4.3), and a release with the fix for TSB-2025-31 (batches with a bogus timestamp deleting tiered-storage data) |
+| Production Kafka | Redpanda BYOC, three zones in asia-south1 (I19) | v25.3 or later, for Kafka topic IDs (KIP-516, §8.1) and `message.timestamp.before/after.max.ms` (§4.3), and a release with the fix for TSB-2025-31 (batches with a bogus timestamp deleting tiered-storage data). Tiered storage on, to a GCS bucket in our project (I6). |
 | Local stack | fake-gcs-server; Redpanda as the Kafka broker; Karapace 6.2.x as the schema registry (D16) | pinned in `deploy/docker-compose.yml` |
 | Autoscaling | Kubernetes HorizontalPodAutoscaler with `prometheus-adapter` for custom metrics (D30) | pinned in `deploy/k8s/` |
 | CI | GitHub Actions on GitHub-hosted runners (I20) | |
@@ -150,8 +152,8 @@ cmd/
   e164hub-loadgen/        dev and tests only
 internal/
   config/                  env vars, validated at startup
-  e164/                    key check (writer), normalization (lookup), murmur2 shard
-  pii/                     HMAC, XChaCha20-Poly1305, KeyProvider
+  e164/                    token check (writer), normalization to E.164 (lookup), murmur2 shard
+  pii/                     phone tokens (AES-256), XChaCha20-Poly1305, KeyProvider
   wire/                    Confluent framing, protowire decoder tables
   registry/                schema registry client (by ID, ID → subject version, subject history), protocompile
   tableschema/             proto → Iceberg schema, field IDs, type mapping, additivity check, column groups
@@ -168,8 +170,9 @@ internal/
   lookup/                  index, reader, hedging, HTTP API
   observability/           metrics, runtime GC metrics, PII-safe logging
   testutil/                conformance-case loader and test helpers
-proto/e164hub/v1/         descriptor.proto, commit.proto, compaction.proto
-testdata/                  test .proto schemas, golden files, requirements.txt
+proto/e164hub/v1/          descriptor.proto, commit.proto, compaction.proto (our topics)
+proto/e164hub/phone/v1/    phone_profile.proto: the raw topic's message (I1)
+testdata/                  test-only schema versions (schemas/), golden files, requirements.txt
 testdata/conformance/      language-independent cases: records in, rows and /vN answers out (§17.2)
 spikes/                    Phase 0 spike code; production code never imports it
 test/e2e/                  end-to-end, chaos, privacy and availability tests (build tag e2e)
@@ -185,7 +188,7 @@ docs/runbooks/
 - Tests that need the local stack carry the build tag `e2e`.
 - Name the requirement a test covers in the comment above it.
 - Behavior that several stages share (the merge rule, the `/vN` answers) is checked against the cases in `testdata/conformance/`, never against expectations copied into each test.
-- Test data is synthetic. Numbers use country code 999, which ITU has reserved and never assigned, e.g. `999000000001`; names are made up. Other columns are drawn to match `testdata/sample-profile.json`, which holds only aggregates: null and zero fractions, ranges, distinct counts and string lengths. Real numbers and names never enter the repository.
+- Test data is synthetic. Numbers use country code 999, which ITU has reserved and never assigned, e.g. the key `+999000000001`; names are made up. Other columns are drawn to match `testdata/sample-profile.json`, which holds only aggregates: null and zero fractions, ranges, distinct counts and string lengths. Real numbers and names never enter the repository.
 - There is no coverage percentage. Instead, every success criterion in `docs/spec.md` needs at least one test (§17.2).
 
 ### 0.5 Code style
@@ -196,24 +199,38 @@ docs/runbooks/
 - Log with `log/slog`. Wrap errors with `%w`. Neither may contain a number, name, payload or key (§12.3).
 
 ```go
-// AppendHMAC appends the HMAC of key to dst and returns the extended slice.
-// It resets h first, and doesn't allocate if dst has room for the sum.
-func AppendHMAC(dst []byte, h hash.Hash, key []byte) []byte {
-	h.Reset()
-	h.Write(key) // hash.Hash.Write never returns an error
-	return h.Sum(dst)
+// Tokenizer turns numbers into phone tokens (D32). It isn't safe for concurrent use.
+type Tokenizer struct {
+	block cipher.Block // AES-256
+	in    [16]byte
 }
 
-// N5: the per-record path doesn't allocate.
-func TestAppendHMACAllocs(t *testing.T) {
-	h := hmac.New(sha256.New, make([]byte, 32))
-	dst := make([]byte, 0, sha256.Size)
-	key := []byte("999000000001")
-	if n := testing.AllocsPerRun(1000, func() { AppendHMAC(dst, h, key) }); n != 0 {
-		t.Errorf("AppendHMAC allocates %v times per call, want 0", n)
-	}
+// AppendToken appends the token of number to dst and returns the extended slice.
+// number must already be in E.164: "+" and at most 15 digits. It doesn't
+// allocate if dst has room for 16 more bytes.
+func (t *Tokenizer) AppendToken(dst, number []byte) []byte {
+	t.in = [16]byte{}
+	copy(t.in[:], number) // zero padding is unambiguous: E.164 has no 0x00 bytes
+	dst = slices.Grow(dst, 16)
+	n := len(dst)
+	dst = dst[:n+16]
+	t.block.Encrypt(dst[n:], t.in[:])
+	return dst
 }
-```
+
+// N5: the per-request path doesn't allocate.
+func TestAppendTokenAllocs(t *testing.T) {
+	b, err := aes.NewCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk := &Tokenizer{block: b}
+	dst := make([]byte, 0, 16)
+	number := []byte("+999000000001")
+	if n := testing.AllocsPerRun(1000, func() { tk.AppendToken(dst, number) }); n != 0 {
+		t.Errorf("AppendToken allocates %v times per call, want 0", n)
+	}
+}```
 
 ### 0.6 Git, pull requests and tasks
 
@@ -244,19 +261,19 @@ Ask before changing any of these (spec: Ask first). A task that needs a change s
 |---|---|---|
 | D1 | Volume: 10B changed records/day; 7–8B distinct numbers. Numbers never change; only their values do. | You |
 | D2 | "Version" means schema version. Each number keeps one row. For each column group (§11.2), the row holds the values of the newest record (highest Kafka offset) that carried that group. There is no record history. | You (latest data; older records keep newer columns); review (groups) |
-| D3 | The raw topic has 256 partitions, fixed forever. Producers key by normalized E.164 and use the murmur2 partitioner. | You |
+| D3 | The raw topic has 256 partitions, fixed forever. Producers key by the phone token (D32) and use the murmur2 partitioner. | You |
 | D4 | 1 Kafka partition = 1 table shard = 1 path prefix `phone_shard=NNN`, so 256 shards. | You |
 | D5 | Messages are protobuf in Confluent wire format: magic byte `0x00`, 4-byte schema ID, message indexes, payload. Producers normally use one schema version at a time. | You |
 | D6 | One Iceberg **v2** table, `phone`, with a GCS-only catalog. Its schema grows by adding columns: each new protobuf field becomes a new column. | You (v2, GCS-only, additive schemas); review (one table) |
 | D7 | `/vN` returns the number's latest data in vN's columns. Columns added after vN are left out. vN columns that no record has set yet are null. The response says which version wrote the newest record. | You |
 | D8 | Upstream does not re-publish on a schema upgrade. Older-schema records may still arrive at any time; they update only the columns they carry, and newer columns keep their values. | You |
 | D9 | Write model: append-only files plus tiered copy-on-write compaction. No Iceberg delete files. | Review |
-| D10 | Freshness: as soon as possible, with no cache tier in front. Once a change is committed, every lookup reflects it from its version's switch time (D31). Kafka to switch is ≤ 82 s worst case, ≈ 45 s typical (§10.4); §16.3 prices the knobs that would make it fresher. | You (requirement, 2026-12-22); Calc §10.4 |
+| D10 | Freshness: as soon as possible, with no cache tier in front. Once a change is committed, every lookup reflects it from its version's switch time (D31). Kafka to switch is ≤ 82 s worst case, ≈ 45 s typical (§10.4); §16.3 prices the knobs that would make it fresher. **Target (spec N3): p99 ≤ 120 s**, which leaves ≈ 38 s over the calculated worst case for slow uploads, retries and a missed commit cycle. | You (requirement and target, 2026-12-22); Calc §10.4 |
 | D11 | Lookup SLO: p99 < 100 ms at up to 1,000 requests/s. Peaks are 10× the 100/s average. | You |
 | D12 | Writers run as a Kubernetes Deployment with no static membership. They use cooperative-sticky rebalancing and at-least-once delivery with idempotent rows, without Kafka transactions. | You (Deployment); review (rest) |
 | D13 | Writer pods have a 4 GiB limit and run with `GOGC=off` + `GOMEMLIMIT`. Neither the per-record path nor Parquet file creation may allocate. Ingest has no GC pauses that matter: the rest of the writer allocates so little that a GC cycle runs at most once an hour per pod at peak, and none pauses for more than 1 ms (§6.9, I17). | You (no allocations; no GC pauses); review (the numbers) |
-| D14 | Numbers are stored only as HMAC-SHA256. `elected_name` is encrypted and decrypted on read. For the POC, keys come from env vars (Vault later). There is no erasure requirement. | You |
-| D15 | Lookup pods learn about new commits from a Kafka topic, with no polling and no Pub/Sub. | You |
+| D14 | Numbers never appear in plaintext on Kafka or in storage, only as phone tokens (D32). `elected_name` arrives encrypted by upstream (D33). Lookups decrypt both the number and the name in their answer. For the POC, keys come from env vars (Vault later). There is no erasure requirement. | You |
+| D15 | Lookup pods learn about new commits from a Kafka topic, with no Pub/Sub. The only poll is a read of `version-hint.text` every 30 s, a safety net for a missed announcement (D31). | You; the safety net and its 30-s interval, you (2026-12-22) |
 | D16 | Local development uses fake-gcs-server for GCS and Karapace as the protobuf schema registry. | You |
 | D17 | Replace most of `internal/` behind new interfaces and remove the committed binaries. | You |
 | D18 | **Lookups use our own Go Parquet reader.** DuckDB is not in the request path. It reads the table in tests, which checks our reader and our metadata, and it serves ad-hoc queries (§10.7). | You (DuckDB only if it reads Iceberg itself; pick one approach); review, revision 6 (Go) |
@@ -272,26 +289,28 @@ Ask before changing any of these (spec: Ask first). A task that needs a change s
 | D28 | **Day-0 dump through Kafka.** On day 0 upstream publishes every number once on the raw topic, with the schema, keys and partitioner of ordinary changes, and holds changes back until the dump is published. After that it sends only changes. Every component, lookups included, treats the dump as ordinary traffic (§11.5). | You (2026-12-22) |
 | D29 | **Majors also run on size.** A shard's major also starts once its recent files hold more rows than its share of the lookup filter budget (≈ 2.4M rows: 625M ÷ 256, §10.3), but no sooner than 30 min after its last one (§9.2). Filters then stay within budget at up to 3× the average rate, the day-0 dump included (§11.5). During the dump that takes ≈ 4–7 of the compactors' 8 cores, since the base is small then (Est). A 3× peak lasting hours after go-live would need ≈ 7–11 cores, so compactors scale out (D30). | Review; you approved (2026-12-22) |
 | D30 | **Pods autoscale** with Kubernetes HorizontalPodAutoscalers on Prometheus metrics (§0.1). **Writers:** 8 to 64 pods, on the largest `writer_consumer_lag_seconds` (target 30 s) and CPU (target 60%, so a GC cycle's marking fits in the headroom, §6.9). They scale up within a minute and down only after 15 min stable, one pod at a time, because each move flushes the moved partitions' open files (§6.4). **Compactors:** 2 to 8 pods, on `compactor_overdue_shards`, the shards whose job is due but not running (§9.1). **Lookups:** 3 (one per zone) to 9, on CPU (target 60%). GKE's cluster autoscaler adds nodes. The ceilings are Redpanda's throughput and the 256 partitions: more than 256 writer pods would sit idle. | You (I3: as fast as possible, 2026-12-22); review (policy) |
-| D31 | **Lookups switch versions together, and never serve a stale one.** Each announcement carries `activate_at_ms`: the commit time plus `E164HUB_ACTIVATION_DELAY` (5 s). Every lookup pod loads the version in the background and swaps it in at that moment, by its own clock, so all pods change within their clock skew. A pod that hasn't loaded a version whose switch time has passed fails its readiness probe and gets no new requests until it catches up. Pods also read `version-hint.text` every 5 s, so a missed announcement can't leave one behind unnoticed. If every pod falls behind, which only GCS trouble can cause, lookups fail instead of answering from an old version (spec N3, N8). | You ("committed, all pods switch", 2026-12-22) |
+| D31 | **Lookups switch versions together, and never serve a stale one.** Each announcement carries `activate_at_ms`: the commit time plus `E164HUB_ACTIVATION_DELAY` (5 s). Every lookup pod loads the version in the background and swaps it in at that moment, by its own clock, so all pods change within their clock skew. A pod that hasn't loaded a version whose switch time has passed fails its readiness probe and gets no new requests until it catches up. Pods also read `version-hint.text` every 30 s, so a missed announcement, which takes Kafka trouble, leaves a pod at most ≈ 30 s behind; it swaps the version in once loaded, without failing readiness, and the change still shows within the 120-s target (spec N3). If every pod falls behind, which only GCS trouble can cause, lookups fail instead of answering from an old version (spec N3, N8). | You ("committed, all pods switch", 2026-12-22) |
+| D32 | **The Kafka key is a phone token, computed upstream.** Upstream writes the number in E.164 (`+` and up to 15 digits, at most 16 bytes), pads it with zero bytes to one 16-byte block, and encrypts that block with AES-256 under a secret key. The 16 raw bytes are the Kafka key and the row's ID, `phone_token`.<br>• **Unique by construction:** AES is a permutation, so two numbers never share a token. A 128-bit hash would only make a collision unlikely (≈ 10⁻¹⁹ across 7.5B numbers).<br>• **No weaker than HMAC:** with the key, a token is decrypted; an HMAC is reversed by trying every number, which takes seconds per country. Without the key, neither can be.<br>• **Who holds the key:** upstream producers and lookup pods (§12.1). Writers, the committer and the compactor never see a number.<br>• **The price:** writers can't check that a producer normalized the number or used the right key; a wrong token is stored where no lookup finds it. The check before the day-0 dump (T7.7) and the shared test vectors (`testdata/token_vectors.json`) catch this before go-live.<br>• **Replaces** revision 6's HMAC-SHA256 computed by writers, and saves 16 B per row. | You (2026-12-22): numbers are personal data and must not travel on Kafka in plaintext; you chose AES over a 128-bit hash |
+| D33 | **Upstream also seals `elected_name`** before sending, in the §12.2 format, with the record's phone token as associated data. The field is `bytes` in the message. Writers copy it and check only its framing; the compactor copies it; lookups open it.<br>• With D32, writers, the committer and the compactor hold no secret at all, and the raw topic carries nothing readable.<br>• **The price:** producers hold a second secret, and need XChaCha20-Poly1305, which most standard libraries lack (§12.2). A value sealed with the wrong key or token is found only when a lookup fails to open it (§14). | You (2026-12-22) |
 
 ## 2. Open inputs
 
 | # | What I need | Why it matters | Default until you answer |
 |---|---|---|---|
-| I1 | The real `.proto` file(s) and the registry subject name | They define the column list and types, which fields hold the number and the name, and whether the message is flat. The subject's version history defines the column groups (§11.2). | The 43 sample columns as one flat message (`testdata/phone_v1.proto`); subject `phones-value` |
-| I2 | The exact bytes of the Kafka key, e.g. `+999000000001` or `999000000001` | The lookup must rebuild them byte for byte, or the HMAC and the shard won't match. | Digits only, country code included, no `+` (the form of the sample's `phone_number` column) |
+| I1 | The real `.proto` file(s) and the registry subject name | They define the column list and types, which fields hold the number and the name, and whether the message is flat. The subject's version history defines the column groups (§11.2). | **Answered (2026-12-22): upstream publishes `e164hub.phone.v1.PhoneProfile`** (`proto/e164hub/phone/v1/phone_profile.proto`), derived from the sample's columns: 40 flat fields, `elected_name` the only personal one. The sample's `phone_number` (the Kafka key carries it), `ds` and `partition_batch` (they look like artifacts of the batch export) are not fields (you confirmed). `spammer` is always sent, true or false; the sample left it empty for false. Subject: `e164hub.phone-profiles-value`, Confluent's default naming for the raw topic (I5). |
+| I2 | The exact bytes of the Kafka key | The lookup must rebuild them byte for byte, or the token and the shard won't match. | **Answered (2026-12-22):** the key is the 16-byte phone token (D32), sent as raw bytes, not through the registry. Before encryption, the number is E.164 with the `+`: ASCII `+`, then the country code and the subscriber number, digits only, no spaces or dashes, at most 15 digits, the first not 0. Example: `+999000000001`. Numbers can be from any country. Every producer uses this form, the day-0 dump included. |
 | I3 | Peak ingest rate, and how long peaks last | Sets writer pod count and arena pool size, and how far compactors scale (D29 needs ≈ 7–11 cores during a 3× peak that lasts hours). | **Answered (2026-12-22): unknown; ingest must keep up as fast as it can.** Pods autoscale (D30). 3× average ≈ 350k rows/s stays the sizing default for minimum pod counts and tests. |
 | I4 | GCP region of the bucket and pods | Sets GCS latency (S2) and prices. Pods must be in the bucket's region. | **Answered:** asia-south1 (D23) |
-| I5 | Kafka version, the raw topic's name, whether we may create topics and set `message.timestamp.type`, and whether upstream producers use Kafka transactions | Needed for the topics in §4.3. Reading a transactional topic uncommitted could ingest records that were later aborted, and aborted records leave offset gaps the gap check would report (§8.4). | Kafka 3.x or later, with rights to create topics. **Transactions answered (2026-12-22): upstream doesn't use them.** A transactional record still pauses its partition and alerts (§6.1), so turning them on later is loud, not silent; reading them would need a short design addendum. |
-| I6 | Raw topic retention | Sets the longest writer outage we can recover from, and the window for re-ingesting skipped records (§6.1). | Must be at least 3 days |
-| I7 | Schema registry compatibility mode | We enforce additivity ourselves (D22), because protobuf compatibility modes allow removing fields. Karapace, for example, accepts a dropped or renamed field in every mode. A strict mode only catches a bad schema earlier, at registration. | BACKWARD or FULL |
-| I8 | Whether nullable fields use proto3 `optional` or wrapper types | Plain proto3 scalars can't be null: an absent value arrives as 0, "" or false. | Required for every field that must be nullable |
-| I9 | Any PII fields besides the number and `elected_name` | Each one needs encrypting (§12.2). | None |
-| I10 | Lookup API authentication and rate limits | Unlimited lookups let someone enumerate numbers. | None in the POC; required before production |
+| I5 | Kafka version, the raw topic's name, whether we may create topics and set `message.timestamp.type`, and whether upstream producers use Kafka transactions | Needed for the topics in §4.3. Reading a transactional topic uncommitted could ingest records that were later aborted, and aborted records leave offset gaps the gap check would report (§8.4). | **Answered (2026-12-22):** Redpanda BYOC v25.3+ (I19). The raw topic is `e164hub.phone-profiles`, and we create it and own its settings (§4.3); upstream producers may only write to it, with `acks=all`. Upstream doesn't use transactions. A transactional record still pauses its partition and alerts (§6.1), so turning them on later is loud, not silent; reading them would need a short design addendum. |
+| I6 | Raw topic retention | Sets the longest writer outage we can recover from, and the window for re-ingesting skipped records (§6.1). Upstream never re-sends a change, so the raw topic is the only place to read a record again. | **Answered (2026-12-22): 7 days, with Redpanda's tiered storage.** Only the last 6 h stay on broker disks; older segments are kept as one copy in a GCS bucket in our project (§4.3). Storage ≈ $6–19/day (§16.2). |
+| I7 | Schema registry compatibility mode | We enforce additivity ourselves (D22), because protobuf compatibility modes allow removing fields. Karapace, for example, accepts a dropped or renamed field in every mode. A strict mode only catches a bad schema earlier, at registration. | **Answered (2026-12-22):** local Karapace runs `FULL_TRANSITIVE`. For production, ask for the same when the registry is chosen (I12), but it isn't required: our own check (D22) is what protects ingest. |
+| I8 | Whether nullable fields use proto3 `optional` or wrapper types | Plain proto3 scalars can't be null: an absent value arrives as 0, "" or false. | **Answered (2026-12-22):** every `PhoneProfile` field is proto3 `optional`, or a `google.type.Date`, so any of them can be null. Wrappers would cost bytes and a nested message per value; the decoder still accepts them (§5.3). |
+| I9 | Any PII fields besides the number and `elected_name` | Each one needs encrypting (§12.2). | **Answered (2026-12-22):** none. `elected_name` is the only sealed field; the other 39 are stored in plaintext. |
+| I10 | Lookup API authentication and rate limits | Unlimited lookups let someone enumerate numbers, and every answer holds a number and a name (D32, D33). | **Answered (2026-12-22):** callers are authenticated external users. Production checks each request's token and limits each caller (§10.1); local development and dev environments run without either. |
 | I11 | Your OK on D18 | Shapes the lookup service. | **Answered:** the Go reader (D18, revision 6) |
-| I12 | Which schema registry (product and version), who runs it, and how we authenticate | We need two calls beyond "fetch schema by ID": the subject and version of an ID, and a subject's versions (§11.2, S7). A production registry usually needs credentials. | A Confluent-compatible API; basic auth from env vars when set. Local development uses Karapace (D16), which has every call we need. |
+| I12 | Which schema registry (product and version), who runs it, and how we authenticate | We need two calls beyond "fetch schema by ID": the subject and version of an ID, and a subject's versions (§11.2, S7). A production registry usually needs credentials. | **Answered (2026-12-22): not decided by us.** Local development uses Karapace (D16), which has every call we need. Code targets the Confluent-compatible API, with basic auth from env vars when set, so any compatible production registry works; S7 criterion 4 runs once it is known, and the fallback covers a missing ID-to-version call. |
 | I13 | *Withdrawn in revision 6.* It asked whether lookup pods may hold GCS HMAC keys, which only DuckDB needed. DuckDB is no longer in the request path (D18). | — | — |
-| I14 | How the table gets the numbers that don't change after go-live | Upstream never re-publishes changes, and the raw topic keeps about 3 days (I6). Without an initial load, every number that hasn't changed since go-live would return 404. | **Answered (2026-12-22):** upstream publishes a full dump of every number through Kafka on day 0, then only changes (D28, §11.5) |
+| I14 | How the table gets the numbers that don't change after go-live | Upstream never re-publishes changes, and the raw topic keeps 7 days (I6). Without an initial load, every number that hasn't changed since go-live would return 404. | **Answered (2026-12-22):** upstream publishes a full dump of every number through Kafka on day 0, then only changes (D28, §11.5) |
 | I15 | What orders records | The merge keeps the highest order key (D27), so a record carrying newer state must always have a later timestamp. | **Answered (2026-12-22):** the Kafka record timestamp, with the raw topic set to `CreateTime`. Several upstream processes may publish changes for one number, and the dump goes through the same producers. That holds if (a) producers' clocks are kept in sync, since a change sent by a lagging clock within the skew of an earlier one loses to it, and (b) every record is stamped when it is sent, the Kafka client's default, so held-back changes are stamped after every dump record (§11.5). |
 | I16 | What "fixed" means for a refused schema (spec F5) | Records keep the schema ID they were produced with, so fixing the registry doesn't change them. | **Answered (2026-12-22):** upstream re-publishes the affected numbers under a corrected schema. An operator, with your approval, moves past the waiting records and closes them as `ACCEPTED_LOSS` (§14). The move-past can come before the re-publish, to unblock other producers' records in the same partitions. |
 | I17 | What "no GC pauses" means (spec N5) | Go can't promise zero cycles: anything that allocates, such as fetch requests to Kafka, HTTP calls to GCS or a metrics scrape, eventually starts one. | **Answered (2026-12-22): GC must never slow ingest, arenas included.** Arenas are mmap'd outside the Go heap and hold no pointers, so the collector never scans, moves or frees them (§6.2). Test: at 2× per-pod peak, at most one cycle per pod per hour, no pause over 1 ms, and records/s during a cycle within 5% of the rate around it (§6.9). |
@@ -319,8 +338,8 @@ Inputs: 10B changes/day (You), 7.5B numbers (You, midpoint of 7–8B), 256 parti
 | Quantity | Value | Basis |
 |---|---|---|
 | Sample data | 48.8 B/row compressed (Snappy), 43 columns, plaintext 12-digit number | Sample: 18.4 MB ÷ 377,065 rows |
-| Row in writer memory | ≈ 410 B | Est → S4: 31 doubles (248 B) + 3 int64 (24) + 4 dates (16) + 1 bool + HMAC (32) + system columns (~32) + strings including the encrypted name (~55) |
-| Row in Parquet (zstd) | ≈ 115 B | Est → S4: sample 48.8 B + HMAC 32 B + 41 B encryption overhead (both incompressible) − plaintext number (~6–7 B) |
+| Row in writer memory | ≈ 394 B | Est → S4: 31 doubles (248 B) + 3 int64 (24) + 4 dates (16) + 1 bool + token (16) + system columns (~32) + strings including the encrypted name (~55) |
+| Row in Parquet (zstd) | ≈ 99 B | Est → S4: sample 48.8 B + token 16 B + 41 B encryption overhead (both incompressible) − plaintext number (~6–7 B). Sizes and costs elsewhere in this plan still use the earlier 410 B and 115 B, so they are up to ≈ 14% high until S4 measures them. |
 | Each column group after the first | + ≈ 5–8 B per row | Est → S4: its `_ord_k` order column (§5.2), plus whatever its new fields hold |
 
 ### 3.3 Storage
@@ -356,7 +375,7 @@ Inputs: 10B changes/day (You), 7.5B numbers (You, midpoint of 7–8B), 256 parti
 ### 4.1 Data flow
 
 ```
-upstream producers  (key = normalized E.164, murmur2, 256 partitions)
+upstream producers  (key = phone token, D32; murmur2, 256 partitions)
         │
         ▼
 raw topic ─────────────► writer pods ─── 1. upload L0 Parquet ──────────────► GCS
@@ -391,12 +410,12 @@ HTTP GET /vN/numbers/{n} ─► lookup pod ─► 1–2 ranged GCS reads ─► 
 
 | Topic | Owner | Partitions | Settings | From → to | Content |
 |---|---|---|---|---|---|
-| raw (name: I5) | upstream | 256 | retention ≥ 3 days (I6), `message.timestamp.type=CreateTime` (D27). Also `message.timestamp.after.max.ms=300000` and `message.timestamp.before.max.ms=3600000` (Redpanda v25.3+): the broker refuses a record stamped more than 5 min ahead or 1 h behind, and its producer sees the error. Retention follows `CreateTime`, so a bogus old timestamp could otherwise get data deleted early. | upstream → writers | Confluent-framed protobuf |
+| `e164hub.phone-profiles` (raw) | us; upstream producers may only write (I5) | 256 | RF 3, min ISR 2, producers send with `acks=all`; retention 7 days (`retention.ms=604800000`, I6) in tiered storage (`redpanda.remote.write=true`, `redpanda.remote.read=true`), with only the last 6 h on broker disks (`retention.local.target.ms=21600000`, tuned in T7.4); `message.timestamp.type=CreateTime` (D27). Also `message.timestamp.after.max.ms=300000` and `message.timestamp.before.max.ms=3600000` (Redpanda v25.3+): the broker refuses a record stamped more than 5 min ahead or 1 h behind, and its producer sees the error. Retention follows `CreateTime`, so a bogus old timestamp could otherwise get data deleted early. | upstream → writers | Confluent-framed protobuf |
 | `e164hub.files` | us | 1 | RF 3, min ISR 2, retention 7 days, `message.timestamp.type=LogAppendTime` | writers, compactors, operators → committer | File descriptors and the raw offsets they cover (§6.7); closed skips (§8.4) |
 | `e164hub.commits` | us | 1 | RF 3, retention 1 day | committer → lookup pods | One message per new metadata version |
 | `e164hub.compaction` | us | 256 (partition = shard) | RF 3, retention 1 day | committer → compactors | Shard state after each commit |
 
-Messages on our own topics are protobuf (`proto/e164hub/v1/`).
+Messages on our own topics are protobuf (`proto/e164hub/v1/`). The raw topic carries `e164hub.phone.v1.PhoneProfile` (`proto/e164hub/phone/v1/phone_profile.proto`, I1). Every `.proto` follows buf's conventions: the package matches the directory and ends in a version, and files pass `buf lint` with the STANDARD rules.
 
 ### 4.4 GCS layout
 
@@ -436,15 +455,14 @@ gs://<bucket>/e164hub/
 | format-version | 2 |
 | schema | system columns (§5.2), plus one column per protobuf field, plus one `_ord_k` column per group after the first. A new schema is added for each new group. |
 | partition spec | spec-id 0: `identity(phone_shard)`, partition field-id 1000 |
-| sort order | order-id 1: `phone_hmac` ascending |
-| properties | `e164hub.schema-subject`; `e164hub.schema-groups` (registry schema ID → how many groups it covers, e.g. `101:1,117:2`); `e164hub.field-groups` (field ID → group); `e164hub.encrypted-fields`; `e164hub.covered-offsets` (raw offsets accounted for, per raw topic ID and partition, §8.4); `write.metadata.previous-versions-max=100`, `write.metadata.delete-after-commit.enabled=true`, `write.parquet.compression-codec=zstd` |
+| sort order | order-id 1: `phone_token` ascending |
+| properties | `e164hub.schema-subject`; `e164hub.schema-groups` (registry schema ID → how many groups it covers, e.g. `101:1,117:2`); `e164hub.field-groups` (field ID → group); `e164hub.encrypted-fields` (field IDs that hold sealed values, from `E164HUB_ENCRYPTED_FIELDS`); `e164hub.token-key-version` (which token key the table's IDs use, §12.1); `e164hub.covered-offsets` (raw offsets accounted for, per raw topic ID and partition, §8.4); `write.metadata.previous-versions-max=100`, `write.metadata.delete-after-commit.enabled=true`, `write.parquet.compression-codec=zstd` |
 
 Like the schema, the properties live in the table's `metadata.json`; they are not separate tables. The committer updates `e164hub.schema-groups` and `e164hub.field-groups` in the same metadata version as the schema change that adds the group, so no reader sees new columns without their groups. The writer learns groups from the registry (§11.2). The compactor and the lookup read them from these properties, which they load anyway with each metadata version, and never call the registry.
 
 **Why not Iceberg's `bucket[256]` transform?** Iceberg buckets with murmur3 and Kafka partitions with murmur2, so the two would put a number in different shards. Moving producers to murmur3 wouldn't fix it:
-- The transform hashes a column stored in the table, and we never store the plaintext number (§12). Its only stored form is `phone_hmac`.
-- Producers can't partition by the HMAC without holding the secret HMAC key.
-- Bucketing `phone_hmac` instead would split every Kafka partition across all 256 buckets, so each writer flush would produce 256 files instead of one.
+- Producers would all have to change partitioner, and every Kafka client defaults to something else (I18).
+- Bucketing `phone_token` with murmur3 would split every Kafka partition across all 256 buckets, so each writer flush would produce 256 files instead of one.
 
 `identity(phone_shard)` costs almost nothing (one value per file), and engines can still prune on it.
 
@@ -454,21 +472,20 @@ System column IDs sit above protobuf's largest field number (536,870,911) and be
 
 | Field ID | Name | Iceberg type | Nullable | Content |
 |---|---|---|---|---|
-| 1,000,000,001 | `phone_hmac` | fixed[32] | no | HMAC-SHA256 of the key bytes (I2) |
+| 1,000,000,001 | `phone_token` | fixed[16] | no | The Kafka key: the phone token (D32) |
 | 1,000,000,002 | `phone_shard` | int | no | Kafka partition, 0–255 |
 | 1,000,000,003 | `src_order` | long | no | Order key (D27) of the newest record merged into the row ("newest" means the highest). Also group 1's order key, because every record sets group 1. |
 | 1,000,000,004 | `src_ts` | timestamptz | no | Kafka timestamp of that record, for information only |
 | 1,000,000,005 | `source_schema_id` | int | no | Registry schema ID of that record |
-| 1,000,000,006 | `hmac_key_version` | int | no | Which HMAC key was used |
 | 1,000,001,000 + k | `_ord_k`, for k ≥ 2 (`_ord_2`, `_ord_3`, …) | long | yes | Order key (D27) of the record that last set group k; null if no record has set it yet. Added with group k. |
 
-ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext now carries its own key version (§12.2), because a merged row can take its groups from different records.
+IDs 1,000,000,006 and 1,000,000,007 are not used. 006 was `hmac_key_version`: one token key covers the whole table, recorded in `e164hub.token-key-version` (§12.1). 007 was revision 2's `enc_key_version`: each ciphertext now carries its own key version (§12.2), because a merged row can take its groups from different records.
 
 **Value columns:**
 - There is one column per protobuf field. Its field ID is the protobuf field number and its name is the protobuf field name. Every value column is nullable, so a file written before the column existed reads as null.
 - Each value column belongs to exactly one column group (§11.2), recorded in `e164hub.field-groups`.
-- Encrypted fields such as `elected_name` keep their ID but are stored as `binary` ciphertext.
-- If the message carries the phone number as plaintext (I1), that field is never written.
+- Sealed fields such as `elected_name` are `bytes` in the message and `binary` in the table. Writers copy them unchanged (D33).
+- `PhoneProfile` doesn't carry the number; the Kafka key does (I1).
 
 ### 5.3 Type mapping
 
@@ -491,14 +508,14 @@ ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext 
 
 ### 5.4 Parquet file layout
 
-- **Rows:** sorted by `phone_hmac`, at most one row per number in a file.
+- **Rows:** sorted by `phone_token`, at most one row per number in a file.
 - **Columns:** those of the schema the file was written with. A file written before a schema change lacks the newer columns; readers project by field ID and read them as null.
 - **Row groups:**
   - About 1 MB compressed, cut at row boundaries.
   - The row count per group comes from the previous file's bytes per row; the first file assumes 115 B.
 - **Pages:** 64 KiB uncompressed, PLAIN encoding, data page v1, zstd.
-- **Statistics:** min/max on `phone_hmac` only.
-- **Bloom filter:** a split-block bloom filter on `phone_hmac` for each row group (D25).
+- **Statistics:** min/max on `phone_token` only.
+- **Bloom filter:** a split-block bloom filter on `phone_token` for each row group (D25).
   - **L0 and L1 files: 14 bits per row,** about 0.2% false positives (Est → S4; the Parquet spec's own table suggests nearer 0.3%, which would add ≈ 0.02 reads per lookup). Lookups probe one filter in every recent file, so this rate sets how many wasted reads a lookup makes (§10.2).
   - **Base files: 10 bits per row,** about 1% (Est → S4). Lookups never probe base filters because they binary-search the base, so these filters only serve ad-hoc readers.
   - Each filter is written after the last row group and before the footer, so one read from the end of the file returns both.
@@ -509,7 +526,7 @@ ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext 
 
 - **Schemas:**
   - `schemas` lists every schema the table has had, and `current-schema-id` names the newest. Adding a group appends a schema with the group's value columns and its `_ord_k` column.
-  - `last-column-id` is the highest ID in use, which is the newest `_ord_k` (or `hmac_key_version` before any group is added). New protobuf fields therefore get IDs *below* it. That is valid Iceberg, because the IDs were never used, but S3 checks that DuckDB and pyiceberg accept it.
+  - `last-column-id` is the highest ID in use, which is the newest `_ord_k` (or `source_schema_id` before any group is added). New protobuf fields therefore get IDs *below* it. That is valid Iceberg, because the IDs were never used, but S3 checks that DuckDB and pyiceberg accept it.
   - Data files don't record a schema ID. Readers project by field ID, and a column missing from a file is null.
 - **Manifests (D25):** 257 in all, split by how often their files change.
   - **The L0 manifest,** shared by all shards, lists every live L0 file. It is rewritten on every commit: L0 files arrive in about a quarter of the shards every 15 s, so it changes every cycle anyway. It holds at most ≈ 2,560 entries (256 shards × ≤ 10 L0 files), ≈ 1.5 MB (Est).
@@ -520,10 +537,10 @@ ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext 
   - New files are marked `ADDED`.
   - Carried files are marked `EXISTING` and keep their original snapshot and sequence numbers.
   - Removed files are marked `DELETED` in the snapshot that removes them and left out of the next rewrite.
-- **Data file fields written:** path, format, partition `{phone_shard}`, record count, size, `lower_bounds` and `upper_bounds` for `phone_hmac` only, `split_offsets` (where each row group starts), and sort order id 1. The fields are the same in every tier.
+- **Data file fields written:** path, format, partition `{phone_shard}`, record count, size, `lower_bounds` and `upper_bounds` for `phone_token` only, `split_offsets` (where each row group starts), and sort order id 1. The fields are the same in every tier.
 - **A file's tier** (L0, L1 or base) is not an Iceberg field. Readers take it from the path: `…/l0/`, `…/l1/` or `…/base/` (§4.4). The lookup needs it to know which files to binary-search (base) and which to probe with bloom filters (L0, L1). For an L0 file, the manifest it sits in says the same.
 - **What differs between tiers is the values:**
-  - An L0 or L1 file's `phone_hmac` bounds span almost the whole HMAC range, because HMACs are random, so bounds can't exclude it. Base files of a shard cover disjoint ranges, so the bounds pick exactly one.
+  - An L0 or L1 file's `phone_token` bounds span almost the whole token range, because tokens look random, so bounds can't exclude it. Base files of a shard cover disjoint ranges, so the bounds pick exactly one.
   - Sizes differ: L0 ≈ 3–5 MB, L1 ≈ 31 MB, base 512 MB.
 - **Manifest list:** one per snapshot. Each manifest's partition summary gives the shards it holds: 0–255 for the L0 manifest, lower bound = upper bound = s for shard s's manifest.
 - **Snapshots:** each committer cycle writes one new `vN.metadata.json`. It holds up to two new snapshots: an `append` for writer files, then a `replace` for compaction results. A schema change goes into the same metadata version, ahead of the snapshots that need it.
@@ -539,13 +556,13 @@ ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext 
 1. **Fetch** from the raw topic with franz-go, using its memory pools (§6.9). Record values point into a pooled decompression buffer. Each record is recycled once its values are copied into the arena.
 2. **Check the frame:** magic byte `0x00`, then the 4-byte schema ID, then the message indexes. The indexes must name the configured message (`E164HUB_RAW_MESSAGE_INDEX`, default `[0]`, I1). A different index means the producer is sending another message type from the same schema.
 3. **Check the key:**
-   - it uses only the characters of the I2 format, with at most 15 digits (the E.164 maximum);
+   - it is exactly 16 bytes, a phone token (D32);
    - `toPositive(murmur2(key)) % 256` equals the partition it was read from.
-4. **HMAC-SHA256 the key** straight into the arena's `phone_hmac` slot, reusing one `hash.Hash` via `Reset` and `Sum(dst[:0])`.
+4. **Copy the key** into the arena's `phone_token` slot. Writers hold no token key and never see a number.
 5. **Decode the payload** with `protowire`, using a table from field number to column. Each value is copied once into the arena.
-6. **Encrypt `elected_name`** straight into the arena (§12.2).
+6. **Check each sealed field** (`E164HUB_ENCRYPTED_FIELDS`): a set value must start with a key version in `E164HUB_ENC_KEY_VERSIONS` and be at least 41 bytes long, so a plaintext name sent by mistake is refused, not stored. Writers hold no key and can't open it (D33).
 7. **Work out the order key** (D27) from the record's Kafka timestamp and offset.
-8. **Append** `src_order` (the order key), `src_ts`, `source_schema_id` and `hmac_key_version`. Set `_ord_k` to the record's order key for each group k ≥ 2 its schema covers, and to null for the others (§11.2). The schema's columns from groups it doesn't cover are null too.
+8. **Append** `src_order` (the order key), `src_ts` and `source_schema_id`. Set `_ord_k` to the record's order key for each group k ≥ 2 its schema covers, and to null for the others (§11.2). The schema's columns from groups it doesn't cover are null too.
 
 **A batch with `LogAppendTime` timestamps** means the raw topic's setting changed. It pauses its partition and alerts (`writer_paused_partitions{reason="log_append_time"}`): broker arrival time would reorder the records.
 
@@ -557,7 +574,7 @@ ID 1,000,000,007 (`enc_key_version` in revision 2) is not used: each ciphertext 
 
 **If something is wrong:**
 - **Steps 2, 3, 5 or 7 fail:** the record is skipped (D20). A wrong message index is the exception: like a bad schema, it pauses the partition (below), because every later record from that producer would fail too.
-  - Reasons: wrong framing, a payload that doesn't decode, a missing or malformed key, a key in the wrong partition, a null value, a missing or non-positive timestamp, or one more than `E164HUB_MAX_FUTURE_SKEW` (5 min) ahead of the writer's clock. Storing a far-future time would freeze the number: every later change would lose to it.
+  - Reasons: wrong framing, a payload that doesn't decode, a missing or malformed key, a key in the wrong partition, a null value, a sealed field that isn't sealed (step 6), a missing or non-positive timestamp, or one more than `E164HUB_MAX_FUTURE_SKEW` (5 min) ahead of the writer's clock. Storing a far-future time would freeze the number: every later change would lose to it.
   - It is added to the batch's skip list, which reaches the committer before the raw offset moves past it (§6.8).
   - Counter `writer_skipped_total{reason}` goes up and an alert fires on the first one. A rewind counts a record again, so the skip files (§8.4), not this counter, say how many were skipped.
   - There is one log line per run of skips (§6.8). It holds the partition, offsets and reason only, never the key or payload.
@@ -603,7 +620,7 @@ A file closes when any of these happens:
 The first file of each partition gets a random 30–90 s deadline instead, so closes don't all fall on the same second.
 
 **Steps:**
-1. **Sort** a preallocated row-index array by (`phone_hmac` ascending, `src_order` descending), in place.
+1. **Sort** a preallocated row-index array by (`phone_token` ascending, `src_order` descending), in place.
 2. **Merge each number's rows by group** (§11.3). The result is one row-index array per group: output row i takes group k's columns from arena row `idx[k][i]`. A number with one record uses the same row for every group.
 3. **Encode** (§7) into a free output buffer. There are 8 buffers of 17 MiB each (Default). 17 MiB is the worst case: a 16 MiB arena that doesn't compress, plus filters and footer.
 4. **Return the arena** to the pool.
@@ -682,8 +699,8 @@ message FileAdded {
   int64  record_count = 7;
   int64  src_order_min = 8;            // order keys (D27), for information
   int64  src_order_max = 9;
-  bytes  hmac_min = 10;
-  bytes  hmac_max = 11;
+  bytes  token_min = 10;
+  bytes  token_max = 11;
   repeated int64 split_offsets = 12; // start of each row group
   int64  uploaded_at_ms = 13;        // pod clock; informational
   string producer = 14;              // pod name
@@ -787,8 +804,8 @@ We write our own encoder for flat schemas. parquet-go and arrow-go allocate per 
 | Row order | One row-index array per column group, from the merge (§6.3): column c's value for output row i comes from row `idx[group(c)][i]`. A permutation is the special case where every group uses the same array. |
 | Encodings | PLAIN values; RLE/bit-packed definition levels for nullable columns |
 | Compression | zstd (`klauspost/compress`): one reused encoder per goroutine, `EncodeAll(src, dst[:0])` |
-| Statistics | min/max on `phone_hmac` only |
-| Bloom filter | split-block, xxhash64 as the Parquet spec requires, on `phone_hmac`, one per row group; bits per row set per tier (§5.4) |
+| Statistics | min/max on `phone_token` only |
+| Bloom filter | split-block, xxhash64 as the Parquet spec requires, on `phone_token`, one per row group; bits per row set per tier (§5.4) |
 | Footer | Thrift compact protocol, written by hand into a preallocated buffer |
 | Output | Writers encode a whole file into one output buffer (§6.3). The compactor streams: each finished row group goes to the upload (§9.2), and only the filters and footer wait in memory until the end of the file (≈ 8 MB for a 512 MB file). |
 | Logical types | STRING, DATE, TIMESTAMP(UTC, MICROS) |
@@ -871,7 +888,7 @@ A cycle runs every 15 s, or sooner once 2,000 descriptors are waiting (Default).
 | `closed` | An operator closed a skip or a gap | partition, first and last offset, outcome |
 | `mismatch` | `records_read` ≠ `records_accepted` + skipped, or `records_read + control_records` ≠ `next_offset − first_offset` | partition, first and next offset, the counts. The file is still committed; `committer_count_mismatch_total` alerts. |
 
-- No line holds a key, a payload or an HMAC, so the files are kept indefinitely.
+- No line holds a key, a payload or a token, so the files are kept indefinitely.
 - They sit outside the table, so orphan GC (§13.2) never sees them. DuckDB reads them with `read_json`.
 - A committer crash after the skip file and before the metadata repeats some lines in another file. Lines are facts keyed by `e164hub.files` offset, so a query removes the duplicates.
 
@@ -922,18 +939,18 @@ A cycle runs every 15 s, or sooner once 2,000 descriptors are waiting (Default).
 
 ### 9.3 Merge algorithm
 
-A k-way merge with a min-heap of inputs, ordered by `phone_hmac` ascending, then `src_order` descending:
+A k-way merge with a min-heap of inputs, ordered by `phone_token` ascending, then `src_order` descending:
 
 - **Inputs:**
   - the base counts as one input, its files read in key order;
   - every L1 and L0 file is one input.
 - **Cursors:** each input keeps its current row group in memory, plus one cursor per column (the current decoded page and a position in it).
 - **Each step:**
-  1. Pop every input whose current row has the smallest HMAC. Each input has at most one row per HMAC, so that is at most one row per input.
+  1. Pop every input whose current row has the smallest token. Each input has at most one row per token, so that is at most one row per input.
   2. Merge those rows by group (§11.3): for each group, pick the row that wins it, then copy that group's columns (and its offset) from that row to the output. A number found in one input is copied as is.
   3. Advance each popped input one row: every column cursor moves one value, decoding a new page only when its current page is used up.
   4. Put them back in the heap.
-- **Output:** a new row group every ≈1 MB and a new file every 512 MB. The output is in strictly increasing HMAC order, so files and row groups never overlap.
+- **Output:** a new row group every ≈1 MB and a new file every 512 MB. The output is in strictly increasing token order, so files and row groups never overlap.
 
 ### 9.4 Resources
 
@@ -960,31 +977,38 @@ A k-way merge with a min-heap of inputs, ordered by `phone_hmac` ascending, then
 `GET /v{N}/numbers/{number}`
 
 - **`{number}`:**
-  - E.164 (`+999000000001`), or national format with `?region=IN`;
-  - normalized with `nyaruka/phonenumbers`, then turned into the key bytes from I2;
+  - E.164 (`+999000000001`), or national format with `?region=`, an ISO 3166 country code such as `IN`. There is no default region, because numbers come from every country: a number without `+` or `region` gets a 400;
+  - normalized with `nyaruka/phonenumbers` to E.164 (I2), then turned into the phone token (D32);
   - checked for syntax only, never with `IsValidNumber`: the library's metadata lags new number ranges, and a number the producers already publish must not get a 400.
+- **Access (I10):** callers are authenticated external users.
+  - **Authentication:** with `E164HUB_AUTH_ISSUER` set (production), every request needs `Authorization: Bearer <token>`, an OIDC token from that issuer for `E164HUB_AUTH_AUDIENCE`. The pod checks its signature against the issuer's published keys, cached, and its expiry. Unset, as in local development and dev environments, there is no check.
+  - **Rate limit:** each caller, by the token's `sub`, gets a token bucket of `E164HUB_RATE_LIMIT` requests a second per pod. A caller's real limit is that times the number of pods: enough to stop scraping, not an exact quota.
+  - **Exposure:** production serves through an external HTTPS load balancer (GKE Gateway) with TLS.
+  - **Metrics** count requests, 404s and rejections per caller, never numbers, so unusual scraping shows.
 - **`/v{N}`** maps to a schema ID through config, e.g. `E164HUB_API_VERSIONS=1:101,2:117`. The table's `e164hub.schema-groups` then gives the groups that schema covers, and so the columns vN returns.
 
 | Status | Body |
 |---|---|
-| 200 | `{"schema_version":2,"recorded_under_schema":1,"as_of":"2026-12-08T10:15:30Z","fields":{…}}`. `fields` holds exactly vN's columns, with names from the proto; nulls are `null`; `elected_name` is decrypted. `recorded_under_schema` and `as_of` describe the newest record merged into the answer: its API version (null if its schema ID has none) and its Kafka timestamp. |
+| 200 | `{"number":"+999000000001","schema_version":2,"recorded_under_schema":1,"as_of":"2026-12-08T10:15:30Z","fields":{…}}`. `fields` holds exactly vN's columns, with names from the proto; nulls are `null`; `number` is the row's `phone_token` decrypted (D32), so it is the E.164 form of the requested number; `elected_name` is decrypted (D33). `recorded_under_schema` and `as_of` describe the newest record merged into the answer: its API version (null if its schema ID has none) and its Kafka timestamp. |
 | 400 | `{"error":"invalid_number"}` |
+| 401 | `{"error":"unauthenticated"}`: no token, or one that fails the check (production only) |
+| 429 | `{"error":"rate_limited"}`, with `Retry-After` |
 | 404 | `{"error":"not_found"}` or `{"error":"unknown_version"}` (N isn't configured) |
 | 503 | `{"error":"not_ready"}` while the index loads, or while the table doesn't have vN's schema yet |
 
-Logs never contain the number or the name. At most they hold the first 8 hex characters of the HMAC.
+Logs never contain the number or the name. At most they hold the first 8 hex characters of the token.
 
 ### 10.2 How a lookup runs
 
-1. **Compute the key:** normalize → key bytes → HMAC → shard = `toPositive(murmur2(key)) % 256`.
+1. **Compute the key:** normalize to E.164 → phone token (D32) → shard = `toPositive(murmur2(token)) % 256`.
 2. **Sources:** the shard's base and its recent (L0 and L1) files, the same for every `/vN`.
 3. **Base:** binary-search the shard's row-group list to find one row group.
-4. **Recent files:** for each file, pick the row group whose HMAC range covers the key and test its bloom filter in memory. Usually nothing matches.
+4. **Recent files:** for each file, pick the row group whose token range covers the token and test its bloom filter in memory. Usually nothing matches.
 5. **Read** all candidate row groups in parallel with ranged GETs.
    - **Hedging:** if a read hasn't answered after the recent p95 (initially 50 ms), send a duplicate request.
    - Hedges are capped at 10% of reads.
-6. **Find the row:** in each row group, binary-search `phone_hmac`, then take that row's values from the other columns.
-7. **Answer:** merge the rows found by group (§11.3), only for the groups vN covers. Keep vN's columns, decrypt, respond.
+6. **Find the row:** in each row group, binary-search `phone_token`, then take that row's values from the other columns.
+7. **Answer:** merge the rows found by group (§11.3), only for the groups vN covers. Keep vN's columns, decrypt the token into `number` and open the sealed fields, respond.
 
 **Expected reads per lookup: ≈ 1.10** (Calc). That's:
 - 1 base read;
@@ -999,8 +1023,8 @@ The index is kept per shard:
 
 | Part | Content | Size | Basis |
 |---|---|---|---|
-| Base | sorted array of row groups: first HMAC (16 B), file, offset, length, rows | ≈ 35 MB | Calc: 862k row groups × 40 B |
-| Recent | for each L0/L1 file and row group: HMAC min/max, offset, length, rows, bloom filter bits | ≈ 0.55 GB typical, 1.1 GB worst case | Calc: 625M keys × 14 bits at the end of a 90-min cycle; majors are staggered, so the typical total is half |
+| Base | sorted array of row groups: first token (16 B), file, offset, length, rows | ≈ 35 MB | Calc: 862k row groups × 40 B |
+| Recent | for each L0/L1 file and row group: token min/max, offset, length, rows, bloom filter bits | ≈ 0.55 GB typical, 1.1 GB worst case | Calc: 625M keys × 14 bits at the end of a 90-min cycle; majors are staggered, so the typical total is half |
 | Schema | `e164hub.schema-groups`, `e164hub.field-groups`, the current schema | small | — |
 
 **How it is built:**
@@ -1016,9 +1040,10 @@ The index is kept per shard:
 ### 10.4 Freshness, startup and stale files
 
 - **Freshness (Calc):** up to 60 s until the file closes, + up to 15 s until the next commit cycle, + ≈ 1 s to commit, + 5 s until the switch (D31). That's ≤ 82 s worst case and ≈ 45 s typical.
+  - A pod that misses an announcement: up to 76 s until the commit, + up to 30 s until its hint read, + a few seconds to load. That's ≤ ≈ 110 s.
 - **Switching versions (D31):**
-  - On an announcement, or when the 5-s read of `version-hint.text` finds a newer version, the pod loads it in the background, in order: version N+1 is swapped in only after N.
-  - At `activate_at_ms`, by the pod's clock, it swaps the loaded version in with one atomic pointer swap. A version found through the hint carries the same switch time, worked out from its snapshot's commit time.
+  - On an announcement, or when the 30-s read of `version-hint.text` finds a newer version, the pod loads it in the background, in order: version N+1 is swapped in only after N.
+  - At `activate_at_ms`, by the pod's clock, it swaps the loaded version in with one atomic pointer swap. A version found only through the hint read has usually passed its switch time, so it is swapped in as soon as it's loaded and doesn't fail readiness: after a Kafka failure every pod would find it at once, and failing them all would stop lookups (N8).
   - **Behind:** if a version's switch time has passed and the pod hasn't finished loading it, the readiness probe fails, so the Service stops sending it new requests. Requests already running finish. It becomes ready again once it has swapped in every version whose time has passed. `lookup_behind_seconds` measures how long.
   - Loading a version takes ≈ 0.3–1 s (Est → T6.2): metadata, manifest list, the L0 manifest, and up to 256 new file tails read in parallel. The 5-s delay leaves room for a slow GCS read; T6.7 measures how often a pod still misses it.
   - Pods switch within their clocks' skew of each other, milliseconds with NTP. A client that asks two pods within that window may see two versions; after it, never.
@@ -1026,7 +1051,7 @@ The index is kept per shard:
   1. Read `version-hint.text`, step forward while `v(N+1)` exists, then load metadata, manifests and every file tail. The pod is ready once that's done and it has every version whose switch time has passed, roughly 30–60 s (Est → Phase 6).
   2. Subscribe to `e164hub.commits` at its end offset, then read `version-hint.text` once more to catch commits made during step 1. Versions only move forward, so an announcement for a version already loaded is ignored.
 
-  If Kafka is unreachable, the pod serves what it loaded and keeps retrying the subscription. Nothing is committed while Kafka is down, because the committer reads its input from Kafka too. The 5-s hint read still finds new versions, if there are any. If the pod falls behind anyway, it stops serving (D31) and `lookup_behind_seconds` alerts.
+  If Kafka is unreachable, the pod serves what it loaded and keeps retrying the subscription. Nothing is committed while Kafka is down, because the committer reads its input from Kafka too. The 30-s hint read still finds new versions, if there are any. If the pod falls behind anyway, it stops serving (D31) and `lookup_behind_seconds` alerts.
 - **A read that returns 404** means the file was already deleted, so the pod has missed announcements. One reload runs for the whole pod: from the last version it loaded up to the current one, the same incremental load an announcement triggers, not a full restart. Requests that get a 404 meanwhile wait for that reload and retry once. Without the single shared reload, every request that hit a deleted file would start its own 30–60 s full load.
 - **Freshness is measured,** not only calculated: when a pod swaps in a snapshot, `lookup_freshness_seconds` records, for each new writer file, now − `src_ts_min` (§6.7). That is how long the file's oldest record took to become visible (spec N3). The Kafka timestamp is the producer's clock unless the raw topic uses `LogAppendTime`.
 
@@ -1104,7 +1129,7 @@ Revision 5 kept two readers and left spike S2 to choose: our Go reader, or DuckD
   - the compactor and the lookup read them from there.
 - **Order columns:** each group k ≥ 2 has an order column `_ord_k` (§5.2). Group 1's is `src_order`, because every record sets group 1.
 
-Example, used in the rest of this section (subject `phones-value`):
+Example, used in the rest of this section (subject `e164hub.phone-profiles-value`; the fields are illustrative):
 
 | Subject version | Schema ID | Fields | Groups covered |
 |---|---|---|---|
@@ -1120,7 +1145,7 @@ Example, used in the rest of this section (subject `phones-value`):
 Every stage that sees several rows for one number merges them the same way: the writer at file close (§6.3), minor and major compaction (§9.3), and the lookup (§10.2).
 
 **Rule:** for each group, take the group's columns from the row with the highest order key for that group (D27).
-- **Group 1, with `src_order`, `src_ts`, `source_schema_id` and `hmac_key_version`:** from the row with the highest `src_order`.
+- **Group 1, with `src_order`, `src_ts` and `source_schema_id`:** from the row with the highest `src_order`.
 - **Group k ≥ 2, with `_ord_k`:** from the row with the highest non-null `_ord_k`. If every row's `_ord_k` is null, the group stays null.
 - **Ties:** equal order keys come from copies of the same record, or from two records of one number with the same version. Either can be used: copies are identical, and a version that repeats with different content is upstream's error. Time keys carry the offset's low bits, so two records stamped in the same millisecond aren't a tie.
 - **Arrival order doesn't matter.** Records can come late, twice, after a rewind, or from a recreated topic; only their order keys count. The example uses small numbers for order keys. The same cases are the first entries in `testdata/conformance/` (§17.2).
@@ -1187,26 +1212,29 @@ On day 0, upstream publishes every number once on the raw topic, with the same s
 
 ## 12. Security and PII
 
-### 12.1 HMAC
+### 12.1 Phone tokens
 
-- **What and how:** HMAC-SHA256 over the exact key bytes (I2).
+- **What and how (D32):** the number in E.164 (`+` and up to 15 digits), padded with zero bytes to 16, encrypted as one AES-256 block. Every language's standard library has AES, so upstream needs no special library. This is safe only because each number is exactly one block; the same construction must never be used on longer data.
 - **Key:**
-  - `E164HUB_HMAC_KEY` (base64, 32 bytes) and `E164HUB_HMAC_KEY_VERSION`, behind a `KeyProvider` interface so Vault can replace env vars later.
-  - Writers and lookup pods hold it; the committer and the compactor never need it.
-- **This is pseudonymization, not anonymization.** Anyone with the key can recover numbers by trying every candidate (≈10¹² of them). Protect the key, and add rate limits to the API (I10).
-- **Key rotation** means rewriting the whole table. It isn't planned; `hmac_key_version` keeps it possible.
+  - `E164HUB_TOKEN_KEY` (base64, 32 bytes) and `E164HUB_TOKEN_KEY_VERSION`, behind a `KeyProvider` interface so Vault can replace env vars later.
+  - Upstream producers and lookup pods hold it, and loadgen and `e164hub-partcheck` hold a test key. Writers, the committer and the compactor never need it.
+  - The committer records the version in `e164hub.token-key-version` when it creates the table. A lookup pod whose version differs refuses to start, because every lookup would miss.
+- **This is pseudonymization, not anonymization.** Anyone with the key can decrypt every token. Protect the key, and add rate limits to the API (I10).
+- **Test vectors:** `testdata/token_vectors.json` lists synthetic numbers and their tokens under a published test key, so each producer can check its implementation.
+- **Key rotation** means every producer switching at once and rewriting the whole table, since every token and shard changes. It isn't planned.
 
 ### 12.2 `elected_name`
 
 - **Cipher:** XChaCha20-Poly1305 (`golang.org/x/crypto/chacha20poly1305`, `NewX`).
   - Each value gets a random 24-byte nonce from `crypto/rand`.
-  - The associated data is `phone_hmac`, so ciphertext moved to another row fails to decrypt.
+  - The associated data is `phone_token`, so ciphertext moved to another row fails to decrypt.
 - **Stored as** `key version (1 B) ‖ nonce (24 B) ‖ ciphertext ‖ tag (16 B)`, i.e. the name + 41 bytes.
   - Each value carries its own key version because a merged row can take its groups from different records (§11.3), so one per-row key version column could be wrong. This replaces revision 2's `enc_key_version` column.
-- **Key:**
-  - `E164HUB_ENC_KEY` (base64, 32 bytes) and `E164HUB_ENC_KEY_VERSION` (1–255).
-  - The lookup holds a map of version → key (`E164HUB_ENC_KEYS`).
-- **Who holds it:** writers encrypt and lookup pods decrypt. The compactor copies ciphertext without decrypting.
+- **Who seals:** upstream producers, before sending (D33), with the current key and its version (1–255). They have the phone token for the associated data, since they computed it.
+  - Go has it in `golang.org/x/crypto`. Most other standard libraries lack XChaCha20-Poly1305; libsodium (`crypto_aead_xchacha20poly1305_ietf`) has bindings for every common language, and Google Tink has it too, with its RAW output prefix.
+  - `testdata/seal_vectors.json` gives known answers with fixed nonces, so each producer can check its code.
+- **Who opens:** lookup pods, with a map of version → key (`E164HUB_ENC_KEYS`). A value that fails to open gets a 500, and `lookup_open_failures_total` goes up and alerts (§15): a producer used a wrong key or token, and answering with a null name would be wrong data.
+- **Who holds no key:** writers check only the framing (§6.1 step 6). The compactor copies ciphertext without opening it.
 - **Why not AES-GCM:** with random nonces, a key is limited to about 2³² messages, and 10B/day passes that in under a day.
 
 ### 12.3 Other
@@ -1251,6 +1279,7 @@ On day 0, upstream publishes every number once on the raw topic, with the same s
 
 | Failure | What happens | Recovery |
 |---|---|---|
+| A producer normalizes a number differently, or uses the wrong token or name key | Wrong token: its records are stored where no lookup looks, and the writer can't tell (D32). Wrong name key or token as associated data: lookups of those numbers get a 500 and `lookup_open_failures_total` alerts (D33). | Caught before go-live by T7.7 against the shared test vectors. Afterwards, fix the producer and re-publish the affected numbers. |
 | Writer pod crashes | Its partitions stop for up to 15 s (session timeout) | New owners resume at the committed offsets and rewrite at most ~60 s of rows; compaction collapses the duplicates |
 | Writer pod stalls | It becomes a zombie | §13.1 |
 | GCS slow or erroring | Uploads retry from their buffers | Backpressure pauses fetching and lag grows; no data is lost |
@@ -1266,7 +1295,7 @@ On day 0, upstream publishes every number once on the raw topic, with the same s
 | Flood of bad records | The partition pauses and alerts; its good records wait too | §6.8 |
 | Raw records missing: deleted by retention before we read them, or jumped over | The gap check alerts after 5 min (§8.4) | Rewind if the raw topic still has them; otherwise close the gap as `ACCEPTED_LOSS` |
 | Lookup pod down | The other replicas serve | The restarted pod reloads from GCS |
-| Lookup pod behind (slow GCS reads, a missed announcement) | It fails readiness and gets no new requests; the others serve (D31) | It catches up through the next announcement or the 5-s hint read, then serves again |
+| Lookup pod behind (slow GCS reads, a missed announcement) | It fails readiness and gets no new requests; the others serve (D31) | It catches up through the next announcement or the 30-s hint read, then serves again |
 | Every lookup pod behind | Lookups fail instead of answering from an old version (D31) | Only GCS trouble can cause it; pods serve again once they catch up |
 | Zone down | One of ≥ 3 lookup pods is lost; the others carry the peak (§10.6). Writers and compactors on that zone rebalance. | Pods reschedule in the remaining zones |
 | Deploy | Rolling update with `maxUnavailable: 0` and a disruption budget (§10.6) | — |
@@ -1296,7 +1325,7 @@ Metrics are exported to Prometheus.
 | `committer_raw_topic_changes_total` | > 0 (§8.1) |
 | `writer_record_ahead_seconds` | > 1 s for 5 min (§6.1) |
 | `writer_skipped_total{reason="order_in_future"}` | > 0 (§6.1) |
-| `lookup_freshness_seconds` | none until spec N3 sets a target; reported as p50, p99 and max (§10.4) |
+| `lookup_freshness_seconds` | p99 > 120 s for 10 min (spec N3), outside the day-0 dump and catch-up after an outage or rewind; also reported as p50, p99 and max (§10.4) |
 | `committer_last_commit_age_seconds` | > 2 min |
 | `committer_replace_rejected_total` | > 0 (informational) |
 | `compactor_last_major_age_seconds` (per shard) | > 3 h |
@@ -1305,6 +1334,7 @@ Metrics are exported to Prometheus.
 | `lookup_ready_pods` | fewer than 3, or none in some zone |
 | `lookup_snapshot_age_seconds` | > 5 min |
 | `lookup_behind_seconds` (per pod) | > 30 s: the pod has stopped serving because it hasn't loaded a version whose switch time has passed (D31) |
+| `lookup_open_failures_total` | > 0: a sealed value didn't open, so a producer used a wrong key or token (§12.2) |
 | `lookup_gcs_reads_per_request` | average > 1.3 for 15 min (expected ≈ 1.10, §10.2) |
 | `lookup_filter_bytes` | above budget |
 | `gcs_ops_total{class,op,component}` (every component) | Class A or Class B count over the last 24 h more than 25% above §16 |
@@ -1312,6 +1342,8 @@ Metrics are exported to Prometheus.
 ---
 
 ## 16. Cost
+
+No budget is set (your choice, 2026-12-22). These are estimates; T7.4 measures them on GCP.
 
 ### 16.1 Assumptions
 
@@ -1363,13 +1395,20 @@ Metrics are exported to Prometheus.
 | Writers' fetches | ≈ 0 | Follower fetching (§6.5); ≈ $8–23 without it |
 | Day-0 dump, once | ≈ $20–75 | Est: 0.9–2.6 TB, replicated twice, plus the producer leg |
 
-Kafka's traffic between zones (≈ $32–93/day) is the largest running cost in the system, about four to thirteen times the GCS operations.
+**Raw topic storage** (I6), not in the totals above either:
+
+| Item | Per day | Basis |
+|---|---|---|
+| 7 days in tiered storage | ≈ $6–19 | Est: 1.2–3.5 TB a day × 7 = 8.4–24.5 TB, one copy in GCS Standard at ≈ $0.023/GB-month. The day-0 dump adds ≈ $0.7–2/day for its first week. |
+| Last 6 h on broker disks | in the Redpanda cluster's price | ≈ 0.3–0.9 TB × 3 replicas |
+
+Kafka's traffic between zones (≈ $32–93/day) is the largest running cost in the system, about four to thirteen times the GCS operations. With raw topic storage, Kafka costs ≈ $38–112/day, against ≈ $8.4/day for the table.
 
 **What's left:** lookup reads are ≈ 80% of Class B and over half of all operations. Without a cache tier, one read per request is the floor. These costs scale with request volume: at a sustained 1,000 req/s, lookup reads alone would be ≈ $38/day.
 
 ### 16.3 Freshness knobs and their price
 
-Freshness is ≤ 82 s worst case, ≈ 45 s typical, including the 5-s switch delay (§10.4, D31); there's no numeric target yet (D10). These are the knobs, priced against §16.2:
+Freshness is ≤ 82 s worst case, ≈ 45 s typical, including the 5-s switch delay (§10.4, D31); against a target of p99 ≤ 120 s (spec N3, D10). These are the knobs, priced against §16.2:
 
 | Knob | Worst case | Typical | Cost per day | Basis |
 |---|---|---|---|---|
@@ -1387,16 +1426,16 @@ Freshness is ≤ 82 s worst case, ≈ 45 s typical, including the 5-s switch del
 |---|---|---|
 | fake-gcs-server | `fsouza/fake-gcs-server` | `-scheme http -port 4443`; our services set `STORAGE_EMULATOR_HOST=localhost:4443` |
 | Kafka | Redpanda (Kafka API) | Topics created by an init script. Redpanda's built-in registry is not used. |
-| Schema registry | Karapace (`ghcr.io/aiven-open/karapace`, 6.2.x) (D16) | Stores schemas in a `_schemas` topic on the Kafka above; loadgen registers `testdata/phone_v*.proto` under `E164HUB_SCHEMA_SUBJECT` |
+| Schema registry | Karapace (`ghcr.io/aiven-open/karapace`, 6.2.x) (D16) | Stores schemas in a `_schemas` topic on the Kafka above; loadgen registers `phone_profile.proto` and the test-only `testdata/schemas/phone_profile_v2.proto` under `E164HUB_SCHEMA_SUBJECT` |
 | writer, committer, compactor, lookup | our images | Same config as production, smaller sizes |
-| loadgen | our image | Generates synthetic rows (§0.4) and produces Confluent-framed protobuf (`testdata/phone_v1.proto`), keyed and partitioned with murmur2 |
+| loadgen | our image | Generates synthetic rows (§0.4) and produces Confluent-framed `PhoneProfile` messages (I1), keyed and partitioned with murmur2 |
 
 ### 17.2 Tests
 
 | Kind | What |
 |---|---|
-| Unit | murmur2 against Kafka's Java test vectors; HMAC and XChaCha20 known answers; protobuf decoding; encoder round trip; Thrift footer |
-| Allocations | `testing.AllocsPerRun == 0` for decode → arena, HMAC, encrypt, sort, merge by group and encode |
+| Unit | murmur2 against Kafka's Java test vectors; AES-256 (FIPS-197), token-vector and XChaCha20 known answers; protobuf decoding; encoder round trip; Thrift footer |
+| Allocations | `testing.AllocsPerRun == 0` for decode → arena, token copy, sealed-field check, token and open (lookup), sort, merge by group and encode |
 | Merge rule | Property tests: merging any split of a number's records, in any order and with duplicates, gives the same row (§11.3) |
 | Conformance | `testdata/conformance/*.yaml`: language-independent cases, each a list of records (offset, timestamp, schema version, fields) with the stored row and the `/vN` answers they must produce. The §11.3 example is the first case. The `groupmerge` tests, the end-to-end oracle, the compactor tests and the lookup API tests all run the same cases. |
 | Spec | The table written by the committer is read by DuckDB `iceberg_scan` (copied to a local directory, `allow_moved_paths`) and by pyiceberg `StaticTable`, before and after a schema change, with the shared L0 manifest holding files of many shards (§5.5). Both must return the same rows as our reader, with null for columns older files lack. |
@@ -1446,7 +1485,7 @@ These run in Phase 0. Each has a pass/fail result that changes the plan.
 | S3 | iceberg-go: can it write manifests, manifest lists and metadata for files we wrote, with our summary property and our conditional create? Do DuckDB and pyiceberg read an evolved table: several schemas, older files lacking newer columns, and new field IDs below `last-column-id` (§5.5)? Do they read the shared L0 manifest, which holds files of every shard, alongside per-shard manifests? | Yes | We write our own on hamba/avro, validated by DuckDB and pyiceberg. If readers reject IDs below `last-column-id`, we reserve protobuf field numbers up front or map them to new IDs (needs a short design addendum) |
 | S4 | Encoder prototype on the sample schema | 0 allocations; ≥ 50 MB/s raw per core; readable by parquet-go, pyarrow and DuckDB. Also measures bytes per row (to check 115 B), the bloom false-positive rate at 10 and 14 bits per row (to check ≈ 1% and ≈ 0.2%, §5.4; the Parquet spec's own table suggests ≈ 1.2% and ≈ 0.3%), and whether readers accept bloom sizes that aren't a power of two | Fix the encoder and revise the sizing. Power-of-two-only filters could double filter memory. |
 | S5 | franz-go v1.22.4 with `WithPools` (`PoolDecompressBytes`, `PoolRecords`) and `Record.Recycle` (§6.9): bytes allocated per record and per second at 50k and 88k records/s; memory held by fetches and pools under the §6.6 settings; `KeepControlRecords` against a topic with transaction markers; revoke → flush → commit | With `GOGC=off` and `GOMEMLIMIT=2500MiB`, at 2× per-pod peak for 1 h: at most one GC cycle and no pause over 1 ms (I17) | Find what's left with the allocation profiler; pool it, or replace franz-go's decompressor with our own (`WithDecompressor`); shrink the arena pool to give `GOMEMLIMIT` more room |
-| S6 | HMAC + XChaCha20 + nonce generation | 0 allocations; ≥ 200k operations/s per core | — |
+| S6 | Phone token (AES-256) + XChaCha20 + nonce generation | 0 allocations; ≥ 200k operations/s per core | — |
 | S7 | Real `.proto` (I1) and registry (I12): fetch by ID; `GET /schemas/ids/{id}/versions` and `GET /subjects/{subject}/versions/{v}`, on Karapace (local) and on the production registry, with its authentication; compile with protocompile, resolving schema references (e.g. `google/type/date.proto`) from the registry; read the message-index path producers use; build the decoder table, decode with zero allocations | Message is flat, every type is supported, references resolve, and both registries answer the calls | Extend the type mapping, or map nested fields to IDs (needs a short design addendum). If `/schemas/ids/{id}/versions` is missing, list the subject's versions and match the ID. |
 
 S2 needs a GCP project, a bucket, and a VM or pod in the target region.
@@ -1482,7 +1521,7 @@ Each phase's tasks, with their acceptance criteria and dependencies, are in [`do
 | Client libraries allocate | GC runs more than once an hour on writers | franz-go's pools (§6.9); S5 measures; our own decompressor if needed |
 | The day-0 dump in the wrong order (I21) | A change published before its number's dump record loses to the older dump value, until the number's next change | Upstream holds changes back until the dump is published (D28) |
 | A 3× peak lasting hours after go-live | Size-triggered majors (D29) need ≈ 7–11 cores against the compactors' 8. Compaction falls behind, and lookups make more reads (up to ≈ 2.9 per lookup, N2 at risk) | Compactors autoscale on overdue shards (D30) |
-| The day-0 dump outlasts raw retention | Records deleted before they are read | ≈ 6 h of ingest against 3 days of retention; the gap check catches anything lost (§8.4) |
+| The day-0 dump outlasts raw retention | Records deleted before they are read | ≈ 6 h of ingest against 7 days of retention; the gap check catches anything lost (§8.4) |
 | Upstream clocks out of step (I15) | Several processes publish changes for one number; a change sent by a lagging clock within the skew of an earlier one loses to it, until the next change | Upstream keeps clocks in sync (NTP); `writer_record_ahead_seconds` shows clocks running ahead, and times more than 5 min ahead are refused (§4.3, §6.1). A lagging clock can't be detected here. |
 | Held-back changes stamped when made, not when sent (I15) | A change made during the dump loses to the dump record of a number read before it but sent after it | Producers stamp at send time, the Kafka client's default (§11.5) |
 | A producer uses a partitioner other than murmur2 | All its records are skipped and its partitions pause | I18; the writer's partition check; the flood pause (§6.8) |
@@ -1504,12 +1543,15 @@ Each phase's tasks, with their acceptance criteria and dependencies, are in [`do
 | Option | Why not |
 |---|---|
 | Copy-on-write on every commit | Every commit touches all shards, so it would rewrite the whole table |
+| Plaintext E.164 key on a locked-down topic, hashed by writers | You (2026-12-22): numbers must not travel on Kafka in plaintext (D32) |
+| HMAC-SHA256 cut to 128 bits as the key | Collisions are unlikely (≈ 10⁻¹⁹), not impossible, and nothing could detect one. With so few possible numbers, an HMAC is no more one-way than AES. AES gives the same 16 bytes with no collisions at all (D32). |
+| vtprotobuf for decoding | You (2026-12-22). It generates code for schemas known at build time, but writers learn new versions from the registry at run time, so fields added later would be dropped until a rebuild. Its structs also allocate per `optional` value and add a copy; our `protowire` decoder copies each value once into the arena with no allocation (§6.1). Our own topics carry a few messages a second, so faster code there saves nothing. |
 | Merge-on-read with positional deletes or deletion vectors | Needs an index of all 7.5B keys to find old rows |
 | Merge-on-read with equality deletes | 10B delete rows a day and slow reads |
 | Kafka transactions | With a Deployment, a crashed pod's open transaction blocks `e164hub.files` until it times out |
 | StatefulSet with static membership | Your decision |
 | Consistent hashing for shards | The partition count is fixed, and identity mapping is exact and even |
-| Pub/Sub notifications; polling `version-hint.text` | Your decisions |
+| Pub/Sub notifications; polling `version-hint.text` as the main way to find versions | Your decisions. A 30-s hint read stays only as a safety net (D15, D31); 5 s was too aggressive (2026-12-22). |
 | DuckDB in the request path, warmed by Go | Rejected in revision 6 (§10.7). At best it equals the Go reader, and only if cache behavior its docs don't describe goes its way. It costs more CPU per lookup, cgo, and HMAC keys or a third-party GCS extension. |
 | Building both readers and letting S2 choose (revision 5) | Doubles the lookup work in S2 and Phase 6 for a variant unlikely to win (§10.7) |
 | One manifest per shard holding all its tiers (revision 3) | L0 files arrive every minute in every shard, so ≈ 403k manifest writes a day (§5.5) |
@@ -1523,7 +1565,7 @@ Each phase's tasks, with their acceptance criteria and dependencies, are in [`do
 | Iceberg itself resolving partial updates (per-column last-write-wins, as in Cassandra) | Iceberg has no per-cell timestamps or merge logic: an update deletes the old row with delete files (rejected above) and writes a whole new one. Apache Paimon's partial-update merge with sequence groups does what §11.3 does, but needs Flink or Spark. |
 | One `groups` count per row instead of one offset per group | Simpler, but a re-ingested record older than a later older-schema record loses entirely (§11.3 example, third event) |
 | Skipping records whose schema isn't additive | Every later record of that schema would be skipped too; pausing and alerting is safer (D22) |
-| Router stage that re-keys the topic | Not needed, because producers key by E.164 with murmur2 |
+| Router stage that re-keys the topic | Not needed, because producers key by the phone token with murmur2 |
 | Two open files per partition during a schema switch | Older-schema records fit in the wider file; only a wider schema closes it (§6.3) |
 | A topic for rejected records, even encrypted | Your decision (D20). The skip files account for every record without copying personal data. The price: a bad record's contents can be inspected only while the raw topic keeps it (I6). |
 | Accounting for skips with log lines and a counter only (revision 4) | Logs expire, a rewind counts twice, and nothing would show a record that vanished without being skipped |
@@ -1547,10 +1589,11 @@ Each phase's tasks, with their acceptance criteria and dependencies, are in [`do
 | `KAFKA_BROKERS` | all | required | Broker list |
 | `SCHEMA_REGISTRY_URL` | writer, committer | required | Registry URL |
 | `SCHEMA_REGISTRY_USERNAME`, `SCHEMA_REGISTRY_PASSWORD` | writer, committer | unset (I12) | Basic auth, when the registry needs it |
-| `E164HUB_SCHEMA_SUBJECT` | writer, committer | required (I1) | The registry subject whose versions define the columns and groups |
-| `E164HUB_RAW_TOPIC` | writer | required (I5) | Raw topic name |
-| `E164HUB_HMAC_KEY`, `E164HUB_HMAC_KEY_VERSION` | writer, lookup | required | HMAC key (base64, 32 bytes) and its version |
-| `E164HUB_ENC_KEY`, `E164HUB_ENC_KEY_VERSION` | writer | required | Encryption key and its version (1–255) |
+| `E164HUB_SCHEMA_SUBJECT` | writer, committer | `e164hub.phone-profiles-value` (I1) | The registry subject whose versions define the columns and groups |
+| `E164HUB_RAW_TOPIC` | writer | `e164hub.phone-profiles` (I5) | Raw topic name |
+| `E164HUB_TOKEN_KEY`, `E164HUB_TOKEN_KEY_VERSION` | lookup, loadgen, partcheck; committer (version only) | required | AES-256 key for phone tokens (base64, 32 bytes) and its version (D32). Upstream producers hold the same key. |
+| `E164HUB_ENC_KEY_VERSIONS` | writer | `1` | Name-key versions upstream may use, e.g. `1,2`. Writers check each sealed value's first byte against them; they hold no keys. |
+| `E164HUB_ENCRYPTED_FIELDS` | writer, committer | `19` | Field numbers upstream seals (`elected_name`). The committer records them in `e164hub.encrypted-fields`; a schema in which one isn't `bytes` is refused. |
 | `E164HUB_ENC_KEYS` | lookup | required | `version:base64key,…` for decryption |
 | `E164HUB_ARENAS`, `E164HUB_ARENA_BYTES` | writer | 48, 16 MiB | Arena pool |
 | `E164HUB_OUTBUFS`, `E164HUB_OUTBUF_BYTES` | writer | 8, 17 MiB | Output buffers |
@@ -1573,12 +1616,14 @@ Each phase's tasks, with their acceptance criteria and dependencies, are in [`do
 | `E164HUB_MAJOR_INTERVAL` | compactor | 90 min | Major cycle per shard |
 | `E164HUB_MAJOR_RECENT_ROWS`, `E164HUB_MAJOR_MIN_INTERVAL` | compactor | 2,400,000, 30 min | Size trigger for majors (D29) |
 | `E164HUB_ACTIVATION_DELAY` | committer | 5 s | Time from a commit to the moment every lookup pod switches to it (D31) |
-| `E164HUB_HINT_POLL` | lookup | 5 s | How often a lookup pod reads `version-hint.text` (D31) |
+| `E164HUB_HINT_POLL` | lookup | 30 s | How often a lookup pod reads `version-hint.text`, the safety net for a missed announcement (D15, D31) |
 | `E164HUB_BASE_FILE_BYTES` | compactor | 512 MiB | Base file size (D25) |
 | `E164HUB_UPLOAD_CHUNK_BYTES` | compactor | 16 MiB | Resumable upload chunk; a multiple of 256 KiB |
 | `E164HUB_BLOOM_BITS_RECENT`, `E164HUB_BLOOM_BITS_BASE` | writer, compactor | 14, 10 | Bloom filter bits per row for L0/L1 files and for base files (§5.4) |
 | `E164HUB_JOBS_PER_POD` | compactor | 4 | Concurrent jobs |
 | `E164HUB_API_VERSIONS` | committer, lookup | required | `/vN` → schema ID, e.g. `1:101,2:117`. The committer adds these schemas at startup (§8.2). |
+| `E164HUB_AUTH_ISSUER`, `E164HUB_AUTH_AUDIENCE` | lookup | unset: no authentication (local, dev) | OIDC issuer URL and expected audience; required in production (I10) |
+| `E164HUB_RATE_LIMIT` | lookup | `200` | Requests a second per caller per pod, with a burst of twice that; applies only with authentication on |
 | `E164HUB_FILTER_BUDGET` | lookup | 1.25 GiB | Bloom filter memory cap |
 | `E164HUB_TAIL_READ_BYTES` | lookup | 256 KiB, 1 MiB, 4 MiB | First suffix read for L0, L1 and base files (§10.3) |
 | `E164HUB_HEDGE_MAX_FRACTION` | lookup | 0.10 | Hedged read cap |
